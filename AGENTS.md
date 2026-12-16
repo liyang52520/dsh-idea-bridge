@@ -112,7 +112,7 @@ idea-plugin/src/main/kotlin/com/yg/dsh/idea/
 dsh-plugin/                # DSH 侧插件（纯 ESM JS，无构建步骤）
 ├── index.js               # host 半：写 location.json + 注册 GET /idea-bridge/pending、
 │                          #          POST /idea-bridge/claim、POST /idea-bridge/ack
-│                          #          （都先过 connection.requestRejection）
+│                          #          （auth: "required"，由 webServer 做认证）
 ├── client.js              # client 半：__ModuleLoader__ 模板；占用 conversation.input.dock，
 │                          #          轮询 pending → claim → captureInsertion()+insertText()(/submit) → ack
 ├── cordis.patch.yml       # insert 一条 id/name 记录
@@ -148,8 +148,10 @@ IDEA: 盯自己的消息文件 ≤3.5s 判定结果 —— .claim 出现=已领�
    （macOS；`dsh://` 只支持 `open` 这一个深链，不携带任何内容）。
 3. **`text` 是唯一进入 composer 的内容**：只发引用，不发代码正文。
 4. 收件箱只由本插件写入、由 DSH 侧删除；两侧都会清理超过 10 分钟的滞留文件。
-5. DSH 侧路由必须保留 `connection.requestRejection(req)` 闸门（页面同源 cookie 自带，
-   不会误伤），并沿用 `ctx.effect(() => ctx.webServer.register(...))` 的注册方式。
+5. DSH 侧路由必须声明 `auth: "required"`（DSH 0.2.2-rc.2 起 `webServer.register` 默认即
+   `required`），由 WebServer 完成 Host/Origin 与浏览器会话认证；**不要再用已移除的
+   `connection.requestRejection`**。并沿用 `ctx.effect(() => ctx.webServer.register(...))`
+   的注册方式。
 
 ## Key Paths / Files
 
@@ -220,6 +222,10 @@ IdeView**，所以编辑器里 `e.getData(LangDataKeys.IDE_VIEW) != null` 同样
 - 桌面客户端的 `dsh-app://app` 页面代理：`main.js:12406-12415` 把非静态路径全部转发，
   `:8268-8299` 删掉 `host/origin/cookie/sec-fetch-site` 再注入宿主 cookie → 闸门放行。
 - 严格路由下 `@` 引用的可解析性由"会话工作目录 == 项目根"保证；跨项目时插件会报错而不是硬塞。
+- **已修复（2026-12-16，DSH 0.3.0-rc.2）**：`connection.requestRejection` 在 0.2.2-rc.2 被移除，
+  host 半旧代码在 handler 里调用它会抛错，页面 fetch `/idea-bridge/pending` 得到 500，IDEA 侧
+  约 1.2s 后看到消息仍在就撤回（日志 `no session claimed`）。三条路由现改用
+  `auth: "required"` 交给 WebServer 认证；在 0.3.0-rc.2 上实测 inbox 消息约 120ms 内被
+  claim 并 ack。
 - Windows/Linux 与 `focusDsh` 的非 macOS 行为未验证。
 - 独立验证报告与可复现脚本见 `docs/verification.md` 与 `docs/verification/`（`run-all.sh`）。
-

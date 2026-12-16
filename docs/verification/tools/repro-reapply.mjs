@@ -35,7 +35,6 @@ function makeCtx() {
     routes, effects,
     ctx: {
       logger: { warn: (...a) => console.log('WARN', String(a[0]?.message ?? a[0])), error: () => {}, info: () => {} },
-      connection: { requestRejection: () => undefined },
       webServer: { register: (r) => { routes.set(r.path, r); return () => routes.delete(r.path); } },
       effect: async (fn) => { const d = await fn(); effects.push(d); return d; }
     }

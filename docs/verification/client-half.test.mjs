@@ -91,7 +91,6 @@ const inboxDir = join(home, 'idea-bridge', 'inbox');
 const routes = new Map();
 const hostCtx = {
   logger: { warn: () => {}, error: () => {}, info: () => {} },
-  connection: { requestRejection: () => undefined },
   webServer: { register: (route) => { routes.set(route.path, route); return () => routes.delete(route.path); } },
   effect: async (fn) => await fn()
 };

@@ -12,7 +12,6 @@ const REPO = new URL('../../../', import.meta.url).pathname;
 const routes = new Map();
 const ctx = {
   logger: { warn: () => {}, error: () => {}, info: () => {} },
-  connection: { requestRejection: () => undefined },
   webServer: { register: (r) => { routes.set(r.path, r); return () => routes.delete(r.path); } },
   effect: async (fn) => await fn()
 };

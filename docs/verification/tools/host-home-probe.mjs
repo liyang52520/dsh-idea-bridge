@@ -21,7 +21,6 @@ const candidates = [
 const mod = await import(pathToFileURL(join(REPO, 'dsh-plugin', 'index.js')).href);
 await mod.apply({
   logger: { warn: () => {}, error: () => {}, info: () => {} },
-  connection: { requestRejection: () => undefined },
   webServer: { register: () => () => {} },
   effect: async (fn) => await fn()
 });

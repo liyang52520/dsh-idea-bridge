@@ -2,9 +2,10 @@
  * Verification harness (not production code).
  *
  * Runs the REAL `dsh-idea-bridge/index.js` host half against a stub cordis
- * context (webServer.register collects routes, connection.requestRejection is
- * programmable, ctx.effect runs the body and records the disposer) and checks
- * contract §2/§3/§4 field by field.
+ * context (webServer.register collects routes and their auth policy, ctx.effect
+ * runs the body and records the disposer) and checks contract §2/§3/§4 field by
+ * field. Route admission itself is the WebServer's job since DSH 0.2.2-rc.2, so
+ * this harness asserts the declared auth policy instead of simulating a gate.
  *
  * Usage: node docs/verification/host-half.test.mjs <fixture.json>
  * The fixture is one message file produced by the real IDEA-side Kotlin code
@@ -42,7 +43,6 @@ function equal(name, actual, expected) {
 const routes = new Map();
 const effects = [];
 const warnings = [];
-let rejection = undefined;
 let sweepCallback = undefined;
 let intervalCount = 0;
 
@@ -55,7 +55,6 @@ globalThis.setInterval = (fn) => {
 
 const ctx = {
   logger: { warn: (...a) => warnings.push(a), error: () => {}, info: () => {} },
-  connection: { requestRejection: () => rejection },
   webServer: {
     register(route) {
       if (routes.has(route.path)) throw new Error(`duplicate route ${route.path}`);
@@ -125,6 +124,13 @@ equal('bridge dir mode is 0700', (statSync(bridgeDir).mode & 0o777).toString(8),
 equal('inbox dir mode is 0700', (statSync(inboxDir).mode & 0o777).toString(8), '700');
 check('three routes registered (v1.1: pending + claim + ack)',
   routes.has('/idea-bridge/pending') && routes.has('/idea-bridge/claim') && routes.has('/idea-bridge/ack'));
+equal('all routes declare auth: required',
+  [...routes.values()].map((route) => [route.path, route.auth]).sort(),
+  [
+    ['/idea-bridge/ack', 'required'],
+    ['/idea-bridge/claim', 'required'],
+    ['/idea-bridge/pending', 'required']
+  ]);
 check('sweeper timer created', intervalCount === 1 && typeof sweepCallback === 'function');
 
 // ---- §3/§4 pending ---------------------------------------------------------
@@ -250,20 +256,10 @@ const big = makeRes();
 await get('/idea-bridge/ack')(makeReq('POST', 'x'.repeat(70 * 1024)), big);
 equal('ack oversized body -> 413', big.statusCode, 413);
 
-// ---- the connection gate ---------------------------------------------------
-rejection = 401;
-const g1 = makeRes();
-await get('/idea-bridge/pending')(makeReq('GET'), g1);
-equal('rejected pending -> 401 with empty body', [g1.statusCode, g1.body], [401, undefined]);
-const g2 = makeRes();
-writeFileSync(join(inboxDir, 'gate-000.json'), JSON.stringify({ ...fixture, id: 'gate-000' }), { mode: 0o600 });
-await get('/idea-bridge/ack')(makeReq('POST', JSON.stringify({ ids: ['gate-000'] })), g2);
-equal('rejected ack -> 401 and file kept', [g2.statusCode, existsSync(join(inboxDir, 'gate-000.json'))], [401, true]);
-rejection = 403;
-const g3 = makeRes();
-await get('/idea-bridge/pending')(makeReq('GET'), g3);
-equal('rejection status is passed through verbatim (403)', g3.statusCode, 403);
-rejection = undefined;
+// ---- route admission -------------------------------------------------------
+// DSH 0.2.2-rc.2 moved admission into webServer.register: a handler no longer
+// sees unauthenticated requests, so there is no handler-level 401 to produce.
+mk('gate-000', Date.now() - 500);
 
 // ---- sweeper ---------------------------------------------------------------
 // NOTE: the sweeper ages files by mtime, while the listing ages them by

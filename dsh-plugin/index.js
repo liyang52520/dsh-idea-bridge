@@ -12,16 +12,19 @@
  *    (contract §4, v1.1).
  *
  * Only first-party extension points are used. The route/registration shape,
- * the `connection.requestRejection` gate, the bounded body reader, and the
- * JSON/method responses mirror `@deepseek-ai/dsh-host-open-in-app`
- * (`lib/index.js:1171-1203` for the helpers, `:1263-1282` for the gate and
- * the `ctx.effect(() => ctx.webServer.register(...))` pattern). The
- * `webServer.register` contract itself is
+ * the bounded body reader, and the JSON/method responses mirror
+ * `@deepseek-ai/dsh-host-open-in-app` (`lib/index.js:1171-1203` for the
+ * helpers and the `ctx.effect(() => ctx.webServer.register(...))` pattern).
+ * The `webServer.register` contract itself is
  * `@deepseek-ai/dsh-host-webserver` (`lib/index.js:320-333`: exact/prefix
  * tables, duplicate `(kind, path)` throws, the returned function disposes).
- * The exposed surface is `@deepseek-ai/dsh-harness`'s `connection` service:
- * `requestRejection(request)` returns `undefined` to admit or the HTTP
- * status to reject with (`@deepseek-ai/dsh-client-connection/lib/index.js:736-750`).
+ *
+ * Since DSH 0.2.2-rc.2 route admission is owned by the WebServer: every route
+ * defaults to `auth: "required"`, and `connection.requestRejection` no longer
+ * exists (see upgrade guide `connection-page-peer`). The routes therefore
+ * declare their policy as `auth: "required"` and keep no manual gate; the
+ * Host/Origin fence and the browser-session credential are checked by the
+ * WebServer before the handler runs.
  *
  * It never reads credentials, never calls `/api/*`, never starts a process,
  * and never writes a file it does not own.
@@ -35,8 +38,8 @@ import { join, resolve } from "node:path";
 
 /** Cordis function-plugin name. */
 export const name = "idea-bridge";
-/** The route carrier and the trust fence every route asks first. */
-export const inject = ["webServer", "connection"];
+/** The route carrier. Route admission (Host/Origin fence + browser auth) is the WebServer's job. */
+export const inject = ["webServer"];
 
 /** Directory under `$DSH_HOME` owned by this bundle. */
 const BRIDGE_DIR_NAME = "idea-bridge";
@@ -424,15 +427,6 @@ export async function apply(ctx) {
     warn(ctx, error);
   }
 
-  /** Ask the composition's trust fence first: Host/Origin fence plus browser-session auth. */
-  const rejected = (req, res) => {
-    const rejection = ctx.connection.requestRejection(req);
-    if (rejection === undefined) return false;
-    res.statusCode = rejection;
-    res.end();
-    return true;
-  };
-
   /**
    * Read and validate a `{"ids":[...]}` body. Returns the ids, or `undefined`
    * after answering 400/413 itself.
@@ -468,8 +462,8 @@ export async function apply(ctx) {
       ctx.webServer.register({
         kind: "exact",
         path: PENDING_PATH,
+        auth: "required",
         handler: async (req, res) => {
-          if (rejected(req, res)) return;
           if (req.method !== "GET") {
             sendMethodNotAllowed(res, "GET");
             return;
@@ -485,8 +479,8 @@ export async function apply(ctx) {
       ctx.webServer.register({
         kind: "exact",
         path: CLAIM_PATH,
+        auth: "required",
         handler: async (req, res) => {
-          if (rejected(req, res)) return;
           if (req.method !== "POST") {
             sendMethodNotAllowed(res, "POST");
             return;
@@ -504,8 +498,8 @@ export async function apply(ctx) {
       ctx.webServer.register({
         kind: "exact",
         path: ACK_PATH,
+        auth: "required",
         handler: async (req, res) => {
-          if (rejected(req, res)) return;
           if (req.method !== "POST") {
             sendMethodNotAllowed(res, "POST");
             return;

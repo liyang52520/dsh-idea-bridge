@@ -17,8 +17,9 @@ DSH 侧插件，把 IntelliJ IDEA 插件写进 `$DSH_HOME/idea-bridge/inbox` 的
 | `cordis.patch.yml`| bundle patch：`insert` 一条 `idea-bridge` / `@local/dsh-idea-bridge` 记录      |
 | `package.json`    | `dsh.bundle.patch` + `dsh.client`（`platform: web`、`immediately`、`inject`）  |
 
-它只使用一方插件在用的公开扩展点（`ctx.webServer.register`、`connection.requestRejection`、
+它只使用一方插件在用的公开扩展点（`ctx.webServer.register` 的 `auth: "required"`、
 `ctx.slots`），不读凭据、不伪造 cookie、不调 `/api/*`、不启动任何进程。详见文末「设计与依据」。
+DSH 0.2.2-rc.2 起路由认证由 `webServer` 负责（旧的 `connection.requestRejection` 已移除）。
 
 ---
 
@@ -29,7 +30,8 @@ DSH 侧插件，把 IntelliJ IDEA 插件写进 `$DSH_HOME/idea-bridge/inbox` 的
 ### 1.1 编辑两个 profile 的 `package.json`
 
 源码目录：`/Users/liyang/IdeaProjects/dsh-idea-bridge/dsh-plugin`（本包，已被 `link:` 引用，
-改完源码**不需要**重新拷贝，但需要重启 DSH）。
+改完源码**不需要**重新拷贝。DSH 的 HMR 在下一次 profile 重新组合时会替换已改动的 linked 包，
+例如在 Plugins 页把本 bundle 关掉再打开，或直接重启 DSH）。
 
 **`~/.dsh/profiles/desktop/package.json`**（桌面客户端用的 profile，当前跑在 127.0.0.1:61058）：
 在 `dsh.profile.bundles` 数组里加一项，在 `dependencies` 里加一行：
@@ -181,7 +183,8 @@ host 半没跑起来。按顺序检查：
 4. 真的重启过 DSH（不是刷新页面）。
 5. DSH 的 Settings → Plugins 里 `idea-bridge` 行如果存在但是 failed，说明插件自身报错：
    先 `node --check index.js`（本包三个 JS 文件都应为语法有效），并确认 DSH 版本包含
-   `conversation.input.dock` 槽位与 `connection` 服务（桌面客户端 0.2.1-rc.2 有）。
+   `conversation.input.dock` 槽位，且 `webServer.register` 支持 `auth: "required"`
+   （DSH 0.2.2-rc.2+；当前已在 0.3.0-rc.2 验证）。
 
 ### 路由返回 401 / 404 / 405
 
@@ -222,7 +225,7 @@ host 半没跑起来。按顺序检查：
 | 用法                                                       | 依据                                                                                              |
 | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | `ctx.effect(() => ctx.webServer.register({kind, path, handler}), label)` | `@deepseek-ai/dsh-host-open-in-app/lib/index.js:1271-1282`；`webServer.register` 语义见 `dsh-host-webserver/lib/index.js:320-333`（exact/prefix 表、重复 `(kind,path)` 抛错、返回 disposer） |
-| 先过闸门：`ctx.connection.requestRejection(req)` → `undefined` 放行 / 否则按状态码结束 | `dsh-host-open-in-app/lib/index.js:1263-1270`（`rejected()` 助手）；返回语义 `dsh-client-connection/lib/index.js:736-750` |
+| 路由认证：`webServer.register({ ..., auth: "required" })`，由 WebServer 在进入 handler 前完成 Host/Origin 与浏览器会话凭据校验 | DSH 升级指南 `docs/upgrade-guide/v0.2.2-rc.2/connection-page-peer/guide.md`：`requestRejection` 被移除，路由默认 `auth: "required"`；当前 `webServer` 服务的 `register` 契约接受 `auth` |
 | `sendJson` / `sendMethodNotAllowed` / 有上限的 body 读取     | `dsh-host-open-in-app/lib/index.js:1177-1203`                                                      |
 | `$DSH_HOME` 解析：`$DSH_HOME`（非空白）> `~/.dsh`，`~` 展开 | `@deepseek-ai/dsh-home-paths/lib/index.js:70-86`、`:109-111`（本包内联同一语义，避免多一个运行时依赖） |
 | `await ctx.effect(async () => {...; return cleanup}, label)` | `dsh-host-directory-picker-auto/lib/index.js:137-161`；Promise 返回值被 `_execute` 用 `.then(safeCollect)` 收尾：`@deepseek-ai/cordis/lib/index.js:1135-1148`（thenable 判定在 `:1145`） |
@@ -232,7 +235,7 @@ host 半没跑起来。按顺序检查：
 | dock 组件能拿到 `inputActions` / `sessionId` / `useSessions`   | 槽位标准 props 表：`dsh-cordis-client-runner/lib/client.js:3366-3385`（`inputActions: InputActions`、`sessionId: SessionId`、`useSessions: UseSessions`）。`conversation.input.activity` 是同一组 props（`:3269-3288`），而 voice-input 正是靠它解构出 `inputActions`（`dsh-experimental-client-ui-voice-input/lib/client.js:1832`、注册处 `:2919`） |
 | `setDraft(text)` / `submit()`                                | `dsh-client-ui-conversation/lib/client.js:14911-14938`（`actions` 面）；经 `ctx.uiSession.provide({hooks:["conversation","input"], props:["inputActions"]})` 提供给 session 作用域：`:19709-19725` |
 | 会话 cwd 用 `useSessions((s) => s.byId[sessionId]?.cwd)` 取   | 同包实际用法 `dsh-client-ui-conversation/lib/client.js:17749`；字段声明 `SessionSummary.cwd?`：`dsh-api-session-controller/lib/typert.host.js:2967` |
-| 同源 fetch 不会被闸门拒                                     | `isTrustedApiRequest`：`sec-fetch-site: cross-site` 才拒、无 Origin 放行、有 Origin 必须同 authority（`dsh-client-connection/lib/index.js:240-249`）；浏览器 cookie 由 `isAuthenticated` 校验（`:546-548`、`:559-570`），cookie 是 `HttpOnly; SameSite=Strict; Path=/` 且绑定 authority（`:346-348`、`:446-477`）。**桌面客户端**的页面 origin 是 `dsh-app://app`，由主进程代理：删掉 `host/origin/cookie/sec-fetch-site` 再注入 Host 下发的 cookie（`/tmp/dshasar/out/lib/main.js:8268-8291`），入口 `protocol.handle` 对 `dsh-app://app/<非静态路径>` 一律 `forwardWebRequest`（`:12406-12415`），因此 `/idea-bridge/*` 能过闸门 |
+| 页面内同源 fetch 能通过认证                                 | 路由声明 `auth: "required"`；浏览器页面自带会话凭据（桌面端由主进程代理注入），同源 `fetch` 不带额外伪造头即可被 WebServer 放行。`curl` 没有凭据时得到 401/403 属正常 |
 | 清理策略                                                     | pending 里丢弃超过 10 分钟的消息（只读不消费）；host 半每 60s 扫一遍删掉超过 10 分钟的 `.json` **和** `.claim`——因为「不属于本会话」的消息故意不 claim/ack，而被领取后崩溃的实例也必须能被回收（契约 §4、§5.2） |
 | 原子领取 `POST /idea-bridge/claim` → `{"claimed":[...]}`     | 契约 §4（v1.1）：对每个 id 用 `writeFile(..., {flag:'wx'})`（即 `O_CREAT\|O_EXCL`）创建 `<inboxDir>/<id>.claim`，只有创建成功的 id 进 `claimed`；这是跨标签页/跨窗口/跨进程的 single-flight，替换掉原先仅存在于单个组件实例内的 `Set`（独立验证报告缺陷 D2） |
 | `location.json` 原子写的临时名用 `randomUUID()`              | 原实现用 `pid` + `Date.now()`，同进程同毫秒并发（60s 心跳与插件重载撞车）会一个 `EEXIST`、一个 `rename` `ENOENT`，并让 `apply()` 在注册任何路由之前抛出（独立验证报告缺陷 D1，复现脚本 `docs/verification/tools/repro-reapply.mjs`） |

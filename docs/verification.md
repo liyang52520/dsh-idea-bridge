@@ -25,7 +25,7 @@ bash docs/verification/run-all.sh          # 全部自动化检查，产物落�
 | 手段 | 说明 |
 |---|---|
 | 真实 Kotlin 产物 | `tools/IdeaPayloadEmitter.java` 直接调用编译后的 `SelectionText.format` + `SelectionPayload.json`，harness 用的是**真正的插件输出**而不是手抄的 JSON |
-| host 半端到端 | `host-half.test.mjs`：stub cordis ctx（`webServer.register` 收集路由、`connection.requestRejection` 可编程、`ctx.effect` 记录 disposer），真跑 `dsh-idea-bridge/index.js`；临时 `DSH_HOME` |
+| host 半端到端 | `host-half.test.mjs`：stub cordis ctx（`webServer.register` 收集路由及其 `auth` 策略、`ctx.effect` 记录 disposer），真跑 `dsh-idea-bridge/index.js`；临时 `DSH_HOME` |
 | client 半端到端 | `client-half.test.mjs`：stub `window.__ModuleLoader__`、两钩子 React shim、虚拟时钟、`fetch` 打进**真实的 host 路由**，真跑 `dsh-idea-bridge/client.js` |
 | IDEA 侧真实调用 | `tools/IdeaBridgeProbe.java`：用 JDK 动态代理伪造 `Application`（只实现 `getService` 返回一个 `BridgeSettings`），从而在 IDE 之外**真正执行** `IdeaBridge.send` / `resolveInboxDir` |
 | 字节码核对 | `javap -c` 检查调用方回退剪贴板的分支确实存在 |
@@ -60,7 +60,7 @@ bash docs/verification/run-all.sh          # 全部自动化检查，产物落�
 | 4.1 | `GET /idea-bridge/pending`：不消费、按 `createdAt` 升序、最多 20 条、丢弃超 10 分钟（按 `createdAt`）、忽略非法 JSON / 非 `.json` / `.tmp` | 【通过】 | host harness 8 条相关断言全 PASS（`pending does not consume the file`、`ordered by createdAt ascending`、`pending caps at 20 items`、`stale (>10min createdAt) dropped`、`.tmp residue is not treated as a message` …） |
 | 4.2 | `POST /idea-bridge/ack`：删除文件、幂等（缺失不算错）、非法 id 拒绝、路径穿越拒绝 | 【通过】 | `ack body {ok:true,removed:2}`、`repeat ack … [200,{ok:true,removed:0}]`、`path-traversal ids are refused, not deleted` |
 | 4.3 | 其他方法 405 + `Allow`；坏 body 400；超大 body 413 | 【通过】 | `pending POST -> 405 + Allow`、`ack GET -> 405 + Allow`、`ack bad JSON -> 400`、`ack non-string ids -> 400`、`ack oversized body -> 413` |
-| 4.4 | 闸门 `connection.requestRejection(req)` 的签名/调用时机/返回值语义与一方插件 `dsh-host-open-in-app` 一致 | 【通过】 | 逐行对照：`index.js:302-308` vs `dsh-host-open-in-app/lib/index.js:1265-1270`；`requestRejection` 返回 `undefined` 放行、否则返回 HTTP 状态（`dsh-client-connection/lib/index.js:737-750`）。harness 验证 401 时 body 为空且**不碰文件**、非 `undefined` 状态码原样透传（403） |
+| 4.4 | 路由认证交给 WebServer：三条路由均显式声明 `auth: "required"`（DSH 0.2.2-rc.2 起默认即 required；旧的 `connection.requestRejection` 已被移除） | 【通过】 | `host-half.test.mjs` / `claim-adversarial.test.mjs` 断言三条路由的 `auth` 均为 `required`；DSH 0.3.0-rc.2 实机：页面 fetch `/idea-bridge/pending` 200 且消息被 claim/ack，无凭据 `curl` 401。依据：DSH 升级指南 `v0.2.2-rc.2/connection-page-peer` |
 | 4.5 | 未注册路径交给既有 fallback | 【通过】 | 真实客户端：`/idea-bridge/nope → 404` |
 | 4.6 | 运行时确实注册了两条路由 | 【通过（v1.0 时点）】 | 真实客户端（无 cookie）：`/idea-bridge/pending → 401`、`/idea-bridge/ack → 401`（401 = 命中闸门，404 = 未注册）；`location.json` 心跳 60s 刷新（pid 53158）。**v1.1 复审时 `/idea-bridge/claim → 404`，即运行中的实例仍是 v1.0 host —— 见 D6** |
 | 4.7 | `location.json` 的原子写临时文件名在并发下唯一 | **【失败】→ 缺陷 D1 →【已修复·复审通过】** | 修复前：并发两次 `apply` → `ENOENT` + `EEXIST`；修复后 `randomUUID()` + 重试，6 并发 × 8 轮 + 冻结时钟场景全绿（「复审」R-D1） |

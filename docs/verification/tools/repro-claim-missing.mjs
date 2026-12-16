@@ -49,7 +49,6 @@ const routes = new Map();
 const host = await import(pathToFileURL(join(REPO, 'dsh-plugin', 'index.js')).href);
 await host.apply({
   logger: { warn: () => {}, error: () => {}, info: () => {} },
-  connection: { requestRejection: () => undefined },
   webServer: { register: (r) => { routes.set(r.path, r); return () => routes.delete(r.path); } },
   effect: async (fn) => await fn()
 });

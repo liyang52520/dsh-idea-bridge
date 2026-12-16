@@ -85,8 +85,11 @@ IDEA 侧：默认 `~/.dsh/idea-bridge/inbox`；若 `location.json` 可读则以�
 
 ## 4. 本地路由（同一 DSH 进程内，走 `ctx.webServer`）
 
-三条路由都由 host 半注册，并沿用一方插件写法：先 `connection.requestRejection(req)`，
-被拒时直接按返回码结束（页面自带 cookie，同源请求不会被拒）。
+三条路由都由 host 半通过 `ctx.webServer.register` 注册，并显式声明 `auth: "required"`。
+自 DSH 0.2.2-rc.2 起，`webServer.register` 默认就是 `required`，Host/Origin 校验与浏览器会话
+凭据由 WebServer 在进入 handler 前完成（该版本移除了旧的 `connection.requestRejection`，见
+DSH 升级指南 `connection-page-peer`）。页面同源 fetch 自带会话凭据会被放行；没有凭据的
+`curl` 得到 401/403 是正常的。
 
 - `GET /idea-bridge/pending`
   → `200 {"items":[<消息文件内容>...]}`，**不消费**。按 `createdAt` 升序，最多 20 条；丢弃超过 10 分钟的。

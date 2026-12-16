@@ -33,7 +33,6 @@ const routes = new Map();
 const effects = [];
 const ctx = {
   logger: { warn: () => {}, error: () => {}, info: () => {} },
-  connection: { requestRejection: () => undefined },
   webServer: { register: (r) => { routes.set(r.path, r); return () => routes.delete(r.path); } },
   effect: async (fn) => { const d = await fn(); effects.push(d); return d; }
 };
@@ -250,28 +249,15 @@ const age = (path, ms) => { const t = (Date.now() - ms) / 1000; utimesSync(path,
   rmSync(jsonFile(id), { force: true });
 }
 
-// ---- 11. the gate still guards claim -------------------------------------
+// ---- 11. the route declares its auth policy -------------------------------
 {
-  const id = nextId();
-  put(id);
-  let rejection = 401;
-  const guarded = {
-    logger: { warn: () => {}, error: () => {}, info: () => {} },
-    connection: { requestRejection: () => rejection },
-    webServer: { register: (r) => { routes.set(r.path, r); return () => {}; } },
-    effect: async (fn) => await fn()
-  };
-  const home2 = mkdtempSync(join(tmpdir(), 'idea-bridge-claim-guard-'));
-  const previous = process.env.DSH_HOME;
-  process.env.DSH_HOME = home2;
-  const mod2 = await import(`${pathToFileURL(join(REPO, 'dsh-plugin', 'index.js')).href}?guard=1`);
-  await mod2.apply(guarded);
-  const res = makeRes();
-  await routes.get('/idea-bridge/claim').handler(makeReq('POST', JSON.stringify({ ids: [id] })), res);
-  equal('rejected claim -> 401 and no marker', [res.statusCode, res.body], [401, undefined]);
-  check('no marker under the guarded home', !existsSync(join(home2, 'idea-bridge', 'inbox', `${id}.claim`)));
-  rejection = undefined;
-  process.env.DSH_HOME = previous;
+  equal('every bridge route requires authentication',
+    [...routes.values()].map((route) => [route.path, route.auth]).sort(),
+    [
+      ['/idea-bridge/ack', 'required'],
+      ['/idea-bridge/claim', 'required'],
+      ['/idea-bridge/pending', 'required']
+    ]);
 }
 
 // final hygiene: ack whatever is still held so the run leaves nothing behind
