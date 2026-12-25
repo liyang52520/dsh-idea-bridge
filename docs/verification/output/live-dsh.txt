@@ -1,8 +1,8 @@
-port=55502 pid=11174
-/idea-bridge/pending         401
-/idea-bridge/claim           401
-/idea-bridge/ack             401
-/idea-bridge/nope            404
+port=4518 pid=54138
+/idea-bridge/pending         403
+/idea-bridge/claim           403
+/idea-bridge/ack             403
+/idea-bridge/nope            403
 
 {
   "version": 1,
@@ -10,6 +10,6 @@ port=55502 pid=11174
   "endpoint": "/idea-bridge/pending",
   "claimEndpoint": "/idea-bridge/claim",
   "ackEndpoint": "/idea-bridge/ack",
-  "pid": 11174,
-  "updatedAt": 1794560589102
+  "pid": 54138,
+  "updatedAt": 1798007738834
 }

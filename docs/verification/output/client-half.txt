@@ -12,13 +12,33 @@ PASS  setDraft + submit happened once, with the contract text
 PASS  message file acknowledged and deleted
 PASS  ack followed the draft write
 PASS  the instance claimed before writing the draft
-PASS  no .claim marker is left behind after ack
+PASS  a claim receipt remains after ack (v1.4 provenance)
 PASS  a delivered id is not delivered again on later ticks
 PASS  submit=false writes the draft without submitting
 PASS  a message for another project is not written
 PASS  a message for another project is not acked
-PASS  an unknown session cwd delivers
-PASS  delivery still works when the slot omits useSessions
+PASS  the claim names the claiming session
+PASS  the claim names the matched project (URI-encoded)
+PASS  a worktree session routes through its projected working directory
+PASS  the claim records the matched identity, not the workspace path
+[dsh-idea-bridge] session "session-5" has no known project yet; holding pending references instead of delivering them to this conversation.
+PASS  an unknown session project delivers nothing
+PASS  an unknown session project claims nothing (no .claim marker)
+PASS  an unknown session project leaves the message for another session
+PASS  a Workspace path routes the message
+PASS  a Workspace-routed message is acknowledged
+PASS  a projected working directory routes the message
+[dsh-idea-bridge] session "session-5d" has no known project yet; holding pending references instead of delivering them to this conversation.
+PASS  a subagent row without a project delivers nothing
+PASS  a subagent row without a project leaves the message
+PASS  a project-less message delivers nothing
+PASS  a project-less message is left untouched
+[dsh-idea-bridge] session "session-5f" has no known project yet; holding pending references instead of delivering them to this conversation.
+PASS  a missing composer never takes a claim
+PASS  a missing composer leaves the message for a later tick
+[dsh-idea-bridge] session "session-6" has no known project yet; holding pending references instead of delivering them to this conversation.
+PASS  a slot without useSessions delivers nothing
+PASS  a slot without useSessions leaves the message
 PASS  hidden document polls nothing
 PASS  failed pending writes nothing
 PASS  failed pending leaves the file
@@ -65,9 +85,15 @@ PASS  a spaced folder chip serializes back to a slash-terminated quoted mention
 PASS  a spaced directory mention is quoted and slash-terminated
 PASS  a spaced directory chip keeps the folder appearance and label
 PASS  a spaced directory message is acknowledged
+PASS  a hidden same-project dock does not claim or write
+PASS  the hidden dock leaves the message for the visible session
+PASS  the visible main-pane session receives the reference
+PASS  the visible session acks the message
+PASS  an edit that reports success without moving the draft revision is retried
+PASS  an edit that leaves the draft revision unchanged is not acknowledged
 PASS  unmount clears every poll timer (host sweeper heartbeat exempt)
 
-# fetch log (tail): POST /idea-bridge/ack, GET /idea-bridge/pending, GET /idea-bridge/pending, POST /idea-bridge/claim, POST /idea-bridge/ack, GET /idea-bridge/pending
-# inbox left: (empty)
+# fetch log (tail): GET /idea-bridge/pending, GET /idea-bridge/pending, POST /idea-bridge/claim, GET /idea-bridge/pending, GET /idea-bridge/pending, GET /idea-bridge/pending
+# inbox left: aaaaaaaa-0000-0000-0000-000000000100.claim, aaaaaaaa-0000-0000-0000-000000000101.claim, aaaaaaaa-0000-0000-0000-000000000102.claim, aaaaaaaa-0000-0000-0000-000000000104.claim, aaaaaaaa-0000-0000-0000-000000000105.claim, aaaaaaaa-0000-0000-0000-000000000107.claim, aaaaaaaa-0000-0000-0000-000000000108.claim, aaaaaaaa-0000-0000-0000-000000000113.claim, aaaaaaaa-0000-0000-0000-000000000114.claim, aaaaaaaa-0000-0000-0000-000000000116.claim, aaaaaaaa-0000-0000-0000-000000000117.claim, aaaaaaaa-0000-0000-0000-000000000118.claim, aaaaaaaa-0000-0000-0000-000000000120.claim, aaaaaaaa-0000-0000-0000-000000000121.claim, aaaaaaaa-0000-0000-0000-000000000122.claim, aaaaaaaa-0000-0000-0000-000000000123.claim, aaaaaaaa-0000-0000-0000-000000000124.claim, aaaaaaaa-0000-0000-0000-000000000125.claim, aaaaaaaa-0000-0000-0000-000000000126.claim, aaaaaaaa-0000-0000-0000-000000000127.claim, aaaaaaaa-0000-0000-0000-000000000128.claim, aaaaaaaa-0000-0000-0000-000000000129.claim
 
-# summary: 68 passed, 0 failed, 0 product defect(s)
+# summary: 90 passed, 0 failed, 0 product defect(s)

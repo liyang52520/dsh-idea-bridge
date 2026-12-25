@@ -14,7 +14,7 @@ plugins {
 }
 
 group = "com.yg.dsh"
-version = "2.1.4"
+version = "2.2.0"
 
 repositories {
     mavenCentral()

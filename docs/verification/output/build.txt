@@ -9,7 +9,7 @@ Daemon will be stopped at the end of the build
 > Task :processTestResources
 
 > Task :compileKotlin
-w: file:///Users/liyang/IdeaProjects/dsh-idea-bridge/idea-plugin/src/main/kotlin/com/yg/dsh/idea/i18n/I18nBundle.kt:7:21 'constructor(p0: String): DynamicBundle' is deprecated. Deprecated in Java.
+w: file:///Users/liyang/Projects/dsh-idea-bridge/idea-plugin/src/main/kotlin/com/yg/dsh/idea/i18n/I18nBundle.kt:7:21 'constructor(p0: String): DynamicBundle' is deprecated. Deprecated in Java.
 
 > Task :compileJava NO-SOURCE
 > Task :classes
@@ -17,7 +17,7 @@ w: file:///Users/liyang/IdeaProjects/dsh-idea-bridge/idea-plugin/src/main/kotlin
 > Task :composedJar
 > Task :prepareTestSandbox UP-TO-DATE
 > Task :prepareTest
-> Task :prepareSandbox UP-TO-DATE
+> Task :prepareSandbox
 > Task :buildSearchableOptions SKIPPED
 > Task :prepareJarSearchableOptions SKIPPED
 > Task :jarSearchableOptions SKIPPED
@@ -28,9 +28,9 @@ w: file:///Users/liyang/IdeaProjects/dsh-idea-bridge/idea-plugin/src/main/kotlin
 > Task :instrumentTestCode SKIPPED
 > Task :test
 
-[Incubating] Problems report is available at: file:///Users/liyang/IdeaProjects/dsh-idea-bridge/idea-plugin/build/reports/problems/problems-report.html
+[Incubating] Problems report is available at: file:///Users/liyang/Projects/dsh-idea-bridge/idea-plugin/build/reports/problems/problems-report.html
 
-BUILD SUCCESSFUL in 13s
-14 actionable tasks: 12 executed, 2 up-to-date
+BUILD SUCCESSFUL in 16s
+14 actionable tasks: 13 executed, 1 up-to-date
 Consider enabling configuration cache to speed up this build: https://docs.gradle.org/9.5.1/userguide/configuration_cache_enabling.html
 exit=0

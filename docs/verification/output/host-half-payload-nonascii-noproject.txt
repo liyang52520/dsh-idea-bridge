@@ -1,5 +1,5 @@
-# DSH_HOME=/var/folders/g3/mnyb6bnn0cz4z5p006dcnmjr0000gn/T/idea-bridge-verify-FVPOzH
-# fixture={"version":1,"id":"33333333-2222-3333-4444-555555555555","createdAt":1794560641791,"source":"idea-selection","kind":"file","submit":false,"projectPath":null,"file":"/Users/liyang/项目/文件.kt","language":null,"lineStart":7,"lineEnd":7,"text":"@/Users/liyang/项目/文件.kt#L7 "}
+# DSH_HOME=/var/folders/g3/mnyb6bnn0cz4z5p006dcnmjr0000gn/T/idea-bridge-verify-VP4qHb
+# fixture={"version":1,"id":"33333333-2222-3333-4444-555555555555","createdAt":1798007778908,"source":"idea-selection","kind":"file","submit":false,"projectPath":null,"file":"/Users/liyang/项目/文件.kt","language":null,"lineStart":7,"lineEnd":7,"text":"@/Users/liyang/项目/文件.kt#L7 "}
 PASS  location.json exists
 PASS  location keys
 PASS  location.version
@@ -14,6 +14,7 @@ PASS  location.json mode is 0600
 PASS  bridge dir mode is 0700
 PASS  inbox dir mode is 0700
 PASS  three routes registered (v1.1: pending + claim + ack)
+PASS  all routes declare auth: required
 PASS  sweeper timer created
 PASS  pending status
 PASS  pending item count
@@ -35,23 +36,28 @@ PASS  repeat ack is idempotent (removed=0, still 200)
 PASS  path-traversal ids are refused, not deleted
 PASS  claim status/body
 PASS  claim marker created
+PASS  claim marker is v1.4 JSON with pid + at
+PASS  a header-less claim records no provenance
 PASS  second claim of the same id is not granted
 PASS  claim for a vanished .json is refused
 PASS  refused claim leaves no marker behind
 PASS  a claimed-but-unacked message is still listed (not consumed by claim)
-PASS  ack removes message + claim together
+PASS  ack removes the message and keeps the claim receipt (v1.4)
 PASS  claim GET -> 405 + Allow
 PASS  claim bad JSON -> 400
 PASS  claim path-traversal id refused
+PASS  provenance claim granted
+PASS  claim marker records the session id
+PASS  claim marker records the decoded project path
+PASS  a malformed project header still claims (provenance is diagnostics)
+PASS  a malformed project header is dropped, not stored
+PASS  provenance messages cleaned up
 PASS  pending POST -> 405 + Allow
 PASS  ack GET -> 405 + Allow
 PASS  ack bad JSON -> 400
 PASS  ack non-string ids -> 400
 PASS  ack empty ids -> 200 removed 0
 PASS  ack oversized body -> 413
-PASS  rejected pending -> 401 with empty body
-PASS  rejected ack -> 401 and file kept
-PASS  rejection status is passed through verbatim (403)
 PASS  sweeper removes files whose mtime is >10min old
 PASS  sweeper keeps old-createdAt/fresh-mtime files (mtime criterion)
 PASS  sweeper does not consume live files
@@ -64,4 +70,4 @@ PASS  a newer instance handshake is not removed by an older process
 
 # logger warnings: 0
 
-# summary: 61 passed, 0 failed
+# summary: 67 passed, 0 failed

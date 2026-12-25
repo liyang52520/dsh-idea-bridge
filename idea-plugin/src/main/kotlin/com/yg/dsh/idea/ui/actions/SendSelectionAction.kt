@@ -112,10 +112,10 @@ class SendSelectionAction : AnAction(I18nBundle.message("action.sendSelection"))
                     )
                 }
                 val payloads = results.map { it.second }
-                // 严格路由：只有 cwd 与项目一致的那个 DSH 会话才会取走消息。
-                // 等待它们取走（或确认没人要），否则用户只会看到 "已发送" 却毫无动静。
+                // 严格路由：只有项目与 `projectPath` 一致的那个 DSH 会话才会取走消息。
+                // 等它**确认写入**（ack）——只看 .claim 会把"领走但没写"报成已发送。
                 val pending = payloads.filter { it.ok && it.bridgeDetected }
-                val outcome = if (pending.isEmpty()) null else IdeaBridge.awaitOutcomes(pending)
+                val delivery = if (pending.isEmpty()) null else IdeaBridge.awaitOutcomes(pending)
                 val sentTexts = texts
                 ApplicationManager.getApplication().invokeLater {
                     val failed = payloads.firstOrNull { !it.ok }
@@ -143,7 +143,35 @@ class SendSelectionAction : AnAction(I18nBundle.message("action.sendSelection"))
                             )
                         }
 
-                        outcome == IdeaBridge.Outcome.UNADJUSTED -> {
+                        delivery?.outcome == IdeaBridge.Outcome.MISROUTED -> {
+                            // 领取标记里的项目与本次项目不符：引用进了别的项目的会话。
+                            // 这是必须显式报警的投递错误，绝不能显示成"已发送"。
+                            Notifications.copyToClipboard(sentTexts.joinToString("\n"))
+                            Notifications.show(
+                                project,
+                                I18nBundle.message(
+                                    "sendSelection.misrouted",
+                                    delivery.foreignProject ?: "",
+                                    project.name,
+                                ),
+                                NotificationType.WARNING,
+                            )
+                        }
+
+                        delivery?.outcome == IdeaBridge.Outcome.CLAIMED -> {
+                            // 会话领走了消息，却没有在超时内确认写入——引用可能卡在别处。
+                            Notifications.copyToClipboard(sentTexts.joinToString("\n"))
+                            Notifications.show(
+                                project,
+                                I18nBundle.message(
+                                    "sendSelection.claimedNotDelivered",
+                                    delivery.claimedProject ?: delivery.claimedSessionId ?: "",
+                                ),
+                                NotificationType.WARNING,
+                            )
+                        }
+
+                        delivery?.outcome == IdeaBridge.Outcome.UNADJUSTED -> {
                             // 没有会话的工作目录等于本项目：消息已被撤回，内容兜底到剪贴板。
                             Notifications.copyToClipboard(sentTexts.joinToString("\n"))
                             Notifications.show(

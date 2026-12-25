@@ -73,8 +73,8 @@ bash docs/verification/run-all.sh          # 全部自动化检查，产物落�
 |---|---|---|---|
 | 5.1 | `ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({name,id,order}, C))` 形状正确；该槽位是 `list`/`scope: session`，`id` 必填 | 【通过】 | 槽位目录 `dsh-cordis-client-runner/lib/client.js:3338-3398`；harness `dock registration options` 一致；`order:15` 夹在实测的 `todo/0`、`goal/10`、`queue/20` 之间，不冲突 |
 | 5.2 | 组件能拿到 `sessionId` / `inputActions` / `useSessions` | 【通过】 | 目录 `standardProps` 三项齐全；会话 props 由 `dsh-client-ui-conversation/lib/client.js:19709-19725` 的 `ctx.uiSession.provide({props:["inputActions"]})` 提供；选择器写法与一方代码 `:17749` 一致 |
-| 5.3 | 仅 `visible` 轮询、首次 800ms、间隔 1500ms | 【通过】 | 虚拟时钟断言 `no fetch before the 800ms first-poll delay`、`first poll fires after the 800ms delay`、`a 1500ms poll interval is armed`、`hidden document polls nothing` |
-| 5.4 | cwd 可知且与 `projectPath` 不符 → 跳过且 **不 ack**；cwd 未知 → 正常投递 | 【通过】 | `a message for another project is not written / not acked`、`an unknown session cwd delivers`、`delivery still works when the slot omits useSessions` |
+| 5.3 | 仅 `visible` 轮询、首次 300ms、间隔 400ms | 【通过】 | 虚拟时钟断言 `no fetch before the 300ms first-poll delay`、`first poll fires after the 800ms delay`（推进到 800ms 后才第一次轮询）、`a 400ms poll interval is armed`、`hidden document polls nothing` |
+| 5.4 | 会话项目身份未知 → **不领取、不投递**（v1.4 失败关闭）；已知且与 `projectPath` 不符 → 跳过且 **不 ack**；Workspace `path` / 投影 `workingDirectory` / `cwd` 任一都可用于路由 | 【通过】 | `an unknown session project delivers nothing / claims nothing / leaves the message`、`a subagent row without a project delivers nothing`、`a message for another project is not written / not acked`、`a Workspace path routes the message`、`a projected working directory routes the message`、`a slot without useSessions delivers nothing`、`a project-less message delivers nothing` |
 | 5.5 | `setDraft(text)`，`submit===true` 时紧接着 `submit()` | 【通过（源码级 + 逻辑级）】 | harness 记录的调用序列完全等于 `[['setDraft', <契约 text>], ['submit']]`；`setDraft` 走 `resolveDraftInput(string)` → 直接写入编辑器（**不会**被解析成引用 chip），`submit()` 同步读 `snapshot.draft`（`publish()` 在 `setDraft` 同步链路上被调用），因此“写完立即提交”成立 |
 | 5.6 | 失败不丢消息：pending 失败不写、ack 失败不删、`setDraft` 抛错不 ack 且下轮重试 | 【通过】 | `failed pending leaves the file` → `next tick recovers`；`ack failure keeps the file for retry` → `next tick retries the ack` 且不重复投递；`a throwing setDraft is retried`（2 次）+ `not acked` |
 | 5.7 | 同一实例内不重复投递 | 【通过】 | `a delivered id is not delivered again on later ticks` |
@@ -82,6 +82,7 @@ bash docs/verification/run-all.sh          # 全部自动化检查，产物落�
 | 5.9 | 渲染上不遮挡 composer（返回 `null`） | 【通过】 | 组件 `return null`；槽位渲染点在 composer 卡片上方 |
 | 5.10 | `delivered` 集合无上限 | 【观察】 | 组件存活期内已消费 id 永不释放（v1.1 改名为 `held`/`settled`/`unacked`，同样无上限；内存量级很小，仅记录） |
 | 5.11 | v1.1：轮询 → claim → 只投递 claimed → ack | **【失败】→ 缺陷 D6** | 正常 v1.1 路径全部 PASS（`the instance claimed before writing the draft`、`no .claim marker is left behind after ack`）；但 `/claim` 不可用时客户端静默不投递（见 D6） |
+| 5.12 | v1.4：claim 携带领取方 `sessionId`/`project`；composer actions 不可用时**不领取** | 【通过】 | `the claim names the claiming session`、`the claim names the matched project (URI-encoded)`、`a missing composer never takes a claim`、`a missing composer leaves the message for a later tick` |
 
 ### §6 IDEA 侧对外行为 / §7 不做什么
 
@@ -363,7 +364,7 @@ DSH_HOME='~/probe-tilde-home' java … IdeaBridgeProbe resolve
 - `both routes registered` → `three routes registered (v1.1: pending + claim + ack)`
 - `three effects registered (handshake + two routes)` → **`four effects registered (v1.1: handshake + three routes)`**
 - 新增 §4 claim 段：claim 状态/`{claimed:[…]}`、marker 建立、重复 claim 不再授予、对已消失 `.json` 不授予且不留 marker、
-  claimed-but-unacked 仍在 pending 里、ack 同时删 `.json`+`.claim`、claim 的 405/400/路径穿越。
+  claimed-but-unacked 仍在 pending 里、ack 删 `.json` 并保留 `.claim` 回执、claim 的 405/400/路径穿越。
 
 三份真实 Kotlin fixture（选区 / 整文件 / 非 ASCII+null）现在各 **60/60**。
 
@@ -561,3 +562,90 @@ when its contents matter"）；目录 chip 用 `appearance: "folder"`，且 `ope
 66 条断言全绿；`host-half` 61×4、`claim-adversarial` 42 条全绿；Kotlin `SelectionTextTest`
 10 条 + `SelectionPayloadTest` 6 条全绿（`./gradlew test`）。活体页面里的视觉确认仍需在
 DSH 输入框里看一眼（本报告只覆盖源码级与 harness 级）。
+
+---
+
+## v1.4（2026-12-23）：跨工作区错投 & "假成功"
+
+### 现象
+
+IDEA 气泡提示"已发送"，但用户盯着的 DSH 会话里没有引用；有时引用出现在**另一个工作区**的
+会话的输入框里。同一个 IDEA 项目在别的时刻又会正确提示"没有工作目录为项目 X 的会话"。
+
+### 根因（三条叠加）
+
+1. **路由失败开放**：`dsh-plugin/client.js` 的严格路由只在 `cwd` 可知且不等于 `projectPath`
+   时跳过（契约 v1.3 §5.2 原文如此）。`cwd` 未知时消息会被**当成属于任何项目**并被当前打开
+   的会话 claim。`cwd` 未知并不罕见：会话目录（`sessions.list`）在页面重载后要过一会儿才到；
+   `projectList()` 为 subagent 合成的行**根本没有 `cwd`**（见
+   `@deepseek-ai/dsh-api-session-controller/lib/types/client/sessions/service.js` 的
+   `origin: 'subagent'` 分支）；slot 在极端组合下也可能拿不到 `useSessions`。任何一处都会让
+   任意项目的引用被当前会话领走。
+2. **claim 被当成成功**：IDEA 侧 `awaitOutcomes` 只要看到 `.claim` 就返回 `CLAIMED` 并提示
+   "已发送"。claim 只证明"某个会话拿走了消息"，不证明写进了 composer。
+3. **先领取、后放弃**：client 在检查 `inputActions` 之前就 claim；`actions === undefined` 时
+   直接 `return`，消息卡在"已领取、未写入"，IDEA 却已经报成功。
+
+### 修复
+
+- 路由**失败关闭**：身份 = Workspace `path` / 投影 `workingDirectory` / `cwd` 任一；三者全无
+  → 本轮不领取、不投递、不 ack。`projectPath` 缺失的消息同样不投递。没有 composer actions
+  时不领取。
+- claim 请求带 `x-idea-bridge-session` / `x-idea-bridge-project`（URI 编码）；host 写进
+  `<id>.claim`（v1.4 JSON，旧两行文本仍可读），并且 **ack 只删 `.json`、保留 `.claim`
+  回执**，IDEA 侧才能在"文件已消失"之后仍核对领取项目；回执由 10 分钟清理回收。
+- IDEA 侧只有 `.json` 消失（ack）才 `DELIVERED`；claim 里的 `project` 与 `projectPath` 不符
+  报 `MISROUTED`（明确提示进了哪个项目）；有 claim 无 ack 报 `CLAIMED`（领取未确认）。超时
+  无 claim 才撤回文件，且撤回前逐个重看 `.claim`，避免删掉刚被领取的消息。
+
+### 验证
+
+- `client-half.test.mjs`：84 条断言全绿，新增 4b/4c（claim 来源头、worktree 场景记录真正匹配的
+  身份）与 5/5b/5c/5d/5e/5f（未知身份不投、Workspace 路径与投影目录可路由、subagent 行不投、
+  无 projectPath 不投、无 composer 不 claim），并把原来断言"未知 cwd 照常投递"的两条改成
+  失败关闭。
+- `host-half.test.mjs`：67 条断言全绿，新增 claim 标记 JSON 形状、来源头解码、坏编码降级。
+- `claim-adversarial.test.mjs`：41 条全绿（标记断言改为 JSON）。
+- Kotlin `IdeaBridgeOutcomeTest`：7 条（无 claim/ack/claim 未确认/旧文本标记/错投/错投但已 ack/项目比较），
+  与 `SelectionTextTest`、`SelectionPayloadTest` 一起在 `./gradlew test` 全绿。
+
+---
+
+## v1.4 追加（2026-12-25）：同项目隐藏会话抢走引用
+
+### 现象与证据
+
+IDEA 气泡"已发送"（`.json` 已被 ack）后，用户眼前的 DSH 输入框没反应；连点三次才出现。
+`~/.dsh/idea-bridge/inbox` 里三次的 `.claim` 都是同一个 `session-d7fd…`（cpc-plugin 的空白
+会话），而它的 localStorage 草稿最后只有**一条** `jiangxi_bms.json` 引用（不是三条）。
+用户后来输入问题的是 a43d（dsh-idea-bridge）——属于另一个工作区的会话。
+
+### 根因（本机活体复现）
+
+DSH 切走会话后，旧会话的 `conversation.input.dock` 组件不会立刻卸载，仍按 400ms 轮询。
+原路由只按 `projectPath` 匹配，**同项目的多个 dock 谁先 fetch 到 pending 谁就 claim**；
+隐藏会话的 `inputActions !== undefined` 不代表 composer 可见。实测：从 a43d 点「新会话」
+回到空白 b62e 后 177ms 写一条 projectPath=dsh-idea-bridge 的测试消息——
+
+- claim 落到**旧** a43d（`sessionId` 也是 a43d），不是眼前的 b62e；
+- 1.5s 后 `.json` 仍在（插入失败、不 ack），b62e 的 composer 没有引用；
+- 同一台机、同一目录下的 b62e 自己拿 claim 时（等 dock 就绪后发）引用立即出现并 ack。
+
+这解释了"IDEA 已提示、输入框无反应（甚至卡在领取）"的可见结果。原始三次 claim 全是 d7fd
+（cpc-plugin 的空白会话）的那段，说明还存在一次"可见 dock 先取到，但上一轮已把 draft 状态
+搅乱"的时序；单凭现有回执无法进一步定因。下面的第一道闸门把"隐藏会话先取到"这条确定
+路径删掉，第二道闸门保证不再 ack 没有真实改动的情形。
+
+### 修复
+
+- `client.js` 新增 `currentSessionId()`：读 `uiWorkspace.selection.getSnapshot().sessionId`
+  （DSH 当前主会话；持久化键 `dsh.sessions.current`）。**只有该 sessionId 的 dock 可以
+  claim/投递**，后台同项目会话不 claim 不 ack；`uiWorkspace` 加入 client 模块 `inject`
+  （DSH 0.3.0-rc.5 有此服务；旧版没有 selection API 时退回旧的项目匹配，不阻塞）。
+- 插入 chip / 纯文本成功后，再 `captureInsertion()`；若 `draftRev` 与插入前相同，说明
+  "applied" 没有真正改 draft → 抛错、不 `settled`、不 ack，下一轮重试。防止"已成功、无反应"。
+- `client-half.test.mjs`：84 → **90** 条全绿（新增 12h 隐藏 dock 不 claim、可见会话接管；
+  12i draftRev 不变时不 ack）。host-half 67×4、claim-adversarial 41 条无回归。
+- 活体验证（Cmd+R 让 client 重新加载后）：同样从 a43d →「新会话」→立刻发消息，claim 现在落到
+  可见的 b62e，`.json` 随即被 ack，b62e composer 立即出现 `client.js #L25-27`。
+  不是本机改动前的 a43d。

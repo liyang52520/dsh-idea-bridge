@@ -107,12 +107,15 @@ function makeRes() {
   };
 }
 const fetchLog = [];
+/** Headers of the most recent claim request (contract §4 v1.4 provenance). */
+let lastClaimHeaders;
 let ackFailures = 0;
 let pendingFailures = 0;
 globalThis.fetch = async (url, init = {}) => {
   const path = String(url).replace(/^https?:\/\/[^/]+/, '').split('?')[0];
   const method = init.method ?? 'GET';
   fetchLog.push(`${method} ${path}`);
+  if (path === '/idea-bridge/claim') lastClaimHeaders = init.headers ?? {};
   if (path === '/idea-bridge/ack' && ackFailures > 0) { ackFailures -= 1; return { ok: false, status: 500, async json() { return {}; } }; }
   if (path === '/idea-bridge/pending' && pendingFailures > 0) { pendingFailures -= 1; return { ok: false, status: 500, async json() { return {}; } }; }
   const route = routes.get(path);
@@ -165,7 +168,11 @@ function makeInstance(props) {
     async unmount() { for (const c of this.cleanups.reverse()) c(); this.cleanups = []; await flushIO(); }
   };
 }
-const mount = (props) => makeInstance(props).mount();
+let lastMountedProps;
+const mount = (props) => {
+  lastMountedProps = props;
+  return makeInstance(props).mount();
+};
 
 // ---- load the client bundle ------------------------------------------------
 const clientSource = readFileSync(join(REPO, 'dsh-plugin', 'client.js'), 'utf8');
@@ -179,7 +186,7 @@ const clientModule = registrations[0].factory((spec) => {
   if (spec === 'react') return React;
   throw new Error(`unexpected require(${spec})`);
 });
-equal('client module inject', clientModule.inject, ['slots']);
+equal('client module inject', clientModule.inject, ['slots', 'uiWorkspace']);
 check('client module exposes apply()', typeof clientModule.apply === 'function');
 
 let registeredOptions;
@@ -202,12 +209,26 @@ let chipMode = 'refuse';
  * initialize it before mounting.
  */
 let chipDraft;
+/**
+ * Main-pane selection (`uiWorkspace.selection.getSnapshot().sessionId`).
+ * `undefined` models a DSH build that exposes no selection API: routing then
+ * falls back to the pre-active-session project-only rule, so the older tests
+ * keep their exact expectations.
+ */
+let activeSessionId;
 clientModule.apply({
   slots: {
     inject(name, cb) { equal('slots.inject name', name, 'conversation.input.dock'); cb(); },
     register(options, component) { registeredOptions = options; Component = component; return () => {}; }
   },
   get(name) {
+    if (name === 'uiWorkspace') {
+      return {
+        selection: {
+          getSnapshot: () => (activeSessionId === undefined ? {} : { sessionId: activeSessionId })
+        }
+      };
+    }
     if (name !== 'sessions') return undefined;
     return {
       scope(sessionId) {
@@ -218,6 +239,10 @@ clientModule.apply({
             chipCalls.push({ sessionId, payload });
             if (chipMode === 'accept') {
               if (chipDraft !== undefined) chipDraft.text = `${payload.reference.clipboardText} `;
+              // DSH really writes the chip into this session's editor: the
+              // shell revision moves, which is what the post-insert guard checks.
+              const chipActions = lastMountedProps?.inputActions;
+              if (chipActions?.state !== undefined) chipActions.state.rev += 1;
               return true;
             }
             return undefined;
@@ -235,10 +260,18 @@ check('registration order 15 does not collide with shipped cells (todo/0, goal/1
 const messageFile = (id) => join(inboxDir, `${id}.json`);
 const put = (payload) => writeFileSync(messageFile(payload.id), JSON.stringify(payload), { mode: 0o600 });
 const fresh = (id, overrides = {}) => ({ ...fixture, id, createdAt: Date.now(), ...overrides });
-const propsFor = (sessionId, cwd, actions) => ({
+/**
+ * Slot props for one dock cell. `options.sessions` / `options.workspaces`
+ * override the two identity snapshots the routing reads (contract §5.2):
+ * the default models a fully catalogued session (a `cwd` row, no Workspace
+ * snapshot), which is the common case.
+ */
+const propsFor = (sessionId, cwd, actions, options = {}) => ({
   sessionId,
   inputActions: actions,
-  useSessions: (selector) => selector({ byId: { [sessionId]: { cwd } } }),
+  useSessions: (selector) =>
+    selector(options.sessions ?? { byId: { [sessionId]: { cwd } }, projectionsBySession: {} }),
+  useWorkspaces: (selector) => selector(options.workspaces ?? { items: [] }),
   // Real slot prop (`useInput: SnapshotSelectorHook<InputState>`); the client reads
   // `state.draft` only to decide whether to pad with a separating space.
   useInput: (selector) => selector({ draft: actions.state?.draft ?? '' })
@@ -278,6 +311,7 @@ function scriptedActions(initial = {}) {
         return false;
       }
       state.draft = `${state.draft.slice(0, span.start)}${text}${state.draft.slice(span.end)}`;
+      state.rev += 1;
       calls.push(['insertText', text]);
       return true;
     },
@@ -304,7 +338,10 @@ const nextId = () => `aaaaaaaa-0000-0000-0000-${String(counter++).padStart(12, '
   check('the instance claimed before writing the draft',
     fetchLog.includes('POST /idea-bridge/claim') && fetchLog.indexOf('POST /idea-bridge/claim') > fetchLog.indexOf('GET /idea-bridge/pending'),
     fetchLog.join(','));
-  check('no .claim marker is left behind after ack', !existsSync(join(inboxDir, `${id}.claim`)));
+  // v1.4: the claim marker is the delivery receipt the IDEA side reads back to
+  // prove the message was taken by the project it expected; the sweeper reclaims it.
+  check('a claim receipt remains after ack (v1.4 provenance)',
+    existsSync(join(inboxDir, `${id}.claim`)));
   await client.unmount();
 }
 
@@ -346,25 +383,157 @@ const nextId = () => `aaaaaaaa-0000-0000-0000-${String(counter++).padStart(12, '
   await client.unmount();
 }
 
-// ---- 5. unknown cwd degrades to delivery ----------------------------------
+// ---- 4b. the claim records which session/project took the message --------
+// Contract §4 v1.4: provenance is what lets the IDEA side prove the claim
+// came from the project it expected instead of trusting ".claim appeared".
 {
   const id = nextId();
   put(fresh(id));
   const actions = scriptedActions();
-  const client = await mount({ sessionId: 'session-5', inputActions: actions, useSessions: (sel) => sel({ byId: {} }) });
+  lastClaimHeaders = undefined;
+  const client = await mount(propsFor('session-4b', fixture.projectPath, actions));
   await advance(800);
-  equal('an unknown session cwd delivers', actions.calls, [['insertText', fixture.text], ['submit']]);
+  equal('the claim names the claiming session',
+    lastClaimHeaders?.['x-idea-bridge-session'], 'session-4b');
+  equal('the claim names the matched project (URI-encoded)',
+    decodeURIComponent(lastClaimHeaders?.['x-idea-bridge-project'] ?? ''),
+    fixture.projectPath);
   await client.unmount();
 }
 
-// ---- 6. missing useSessions prop ------------------------------------------
+// ---- 4c. the claim records the identity that actually matched -------------
+// A worktree session's Workspace path and projected working directory differ;
+// provenance must be the matching one, or the IDEA side reports a correct
+// delivery as a mis-delivery.
+{
+  const id = nextId();
+  put(fresh(id));
+  const actions = scriptedActions();
+  lastClaimHeaders = undefined;
+  const client = await mount(propsFor('session-4c', '/worktree/session', actions, {
+    sessions: {
+      byId: { 'session-4c': { cwd: '/worktree/session' } },
+      projectionsBySession: { 'session-4c': { values: { workingDirectory: fixture.projectPath } } }
+    },
+    workspaces: { items: [{ workspaceId: 'w', path: '/worktree/session', sessionIds: ['session-4c'] }] }
+  }));
+  await advance(800);
+  equal('a worktree session routes through its projected working directory',
+    actions.calls, [['insertText', fixture.text], ['submit']]);
+  equal('the claim records the matched identity, not the workspace path',
+    decodeURIComponent(lastClaimHeaders?.['x-idea-bridge-project'] ?? ''),
+    fixture.projectPath);
+  await client.unmount();
+}
+
+// ---- 5. unknown session identity holds the message (fail closed) ----------
+// Contract §5.2 v1.4: "unknown -> deliver to whatever conversation is open"
+// was the defect this suite used to enshrine; it is exactly how a reference
+// from one IDEA project reached a different workspace's conversation.
+{
+  const id = nextId();
+  put(fresh(id));
+  const actions = scriptedActions();
+  const client = await mount({
+    sessionId: 'session-5',
+    inputActions: actions,
+    useSessions: (sel) => sel({ byId: {}, projectionsBySession: {} }),
+    useWorkspaces: (sel) => sel({ items: [] })
+  });
+  await advance(800);
+  equal('an unknown session project delivers nothing', actions.calls, []);
+  check('an unknown session project claims nothing (no .claim marker)',
+    !existsSync(join(inboxDir, `${id}.claim`)));
+  check('an unknown session project leaves the message for another session',
+    existsSync(messageFile(id)));
+  rmSync(messageFile(id), { force: true });
+  await client.unmount();
+}
+
+// ---- 5b. a Workspace-only identity still routes --------------------------
+// The session catalog row can be missing while the Workspace snapshot already
+// knows which workspace owns the session id.
+{
+  const id = nextId();
+  put(fresh(id));
+  const actions = scriptedActions();
+  const client = await mount(propsFor('session-5b', '/ignored', actions, {
+    sessions: { byId: {}, projectionsBySession: {} },
+    workspaces: { items: [{ workspaceId: 'w1', path: fixture.projectPath, sessionIds: ['session-5b'] }] }
+  }));
+  await advance(800);
+  equal('a Workspace path routes the message', actions.calls, [['insertText', fixture.text], ['submit']]);
+  check('a Workspace-routed message is acknowledged', !existsSync(messageFile(id)));
+  await client.unmount();
+}
+
+// ---- 5c. the Host-projected working directory is an identity -------------
+{
+  const id = nextId();
+  put(fresh(id));
+  const actions = scriptedActions();
+  const client = await mount(propsFor('session-5c', undefined, actions, {
+    sessions: {
+      byId: { 'session-5c': { projectionValues: { workingDirectory: fixture.projectPath } } },
+      projectionsBySession: {}
+    }
+  }));
+  await advance(800);
+  equal('a projected working directory routes the message',
+    actions.calls, [['insertText', fixture.text], ['submit']]);
+  await client.unmount();
+}
+
+// ---- 5d. a synthesized subagent row (no cwd) never steals ----------------
+{
+  const id = nextId();
+  put(fresh(id));
+  const actions = scriptedActions();
+  const client = await mount(propsFor('session-5d', undefined, actions, {
+    sessions: { byId: { 'session-5d': { id: 'session-5d', origin: 'subagent', parentId: 'p' } }, projectionsBySession: {} }
+  }));
+  await advance(800);
+  equal('a subagent row without a project delivers nothing', actions.calls, []);
+  check('a subagent row without a project leaves the message', existsSync(messageFile(id)));
+  rmSync(messageFile(id), { force: true });
+  await client.unmount();
+}
+
+// ---- 5e. a message without projectPath is never routable -----------------
+{
+  const id = nextId();
+  put(fresh(id, { projectPath: null }));
+  const actions = scriptedActions();
+  const client = await mount(propsFor('session-5e', fixture.projectPath, actions));
+  await advance(800);
+  equal('a project-less message delivers nothing', actions.calls, []);
+  check('a project-less message is left untouched', existsSync(messageFile(id)));
+  rmSync(messageFile(id), { force: true });
+  await client.unmount();
+}
+
+// ---- 5f. no composer actions: never claim what cannot be written ---------
+{
+  const id = nextId();
+  put(fresh(id));
+  const client = await mount({ sessionId: 'session-5f' });
+  await advance(800);
+  check('a missing composer never takes a claim', !existsSync(join(inboxDir, `${id}.claim`)));
+  check('a missing composer leaves the message for a later tick', existsSync(messageFile(id)));
+  rmSync(messageFile(id), { force: true });
+  await client.unmount();
+}
+
+// ---- 6. missing useSessions prop -----------------------------------------
 {
   const id = nextId();
   put(fresh(id));
   const actions = scriptedActions();
   const client = await mount({ sessionId: 'session-6', inputActions: actions });
   await advance(800);
-  equal('delivery still works when the slot omits useSessions', actions.calls, [['insertText', fixture.text], ['submit']]);
+  equal('a slot without useSessions delivers nothing', actions.calls, []);
+  check('a slot without useSessions leaves the message', existsSync(messageFile(id)));
+  rmSync(messageFile(id), { force: true });
   await client.unmount();
 }
 
@@ -584,9 +753,10 @@ for (const mode of ['refuse', 'explode']) {
   const id = nextId();
   put(fresh(id, { submit: true }));
   let inserts = 0;
+  let insertRev = 1;
   const actions = {
-    captureInsertion: () => ({ start: 0, end: 0, draftRev: 1 }),
-    insertText(text) { inserts += 1; return true; },
+    captureInsertion: () => ({ start: 0, end: 0, draftRev: insertRev }),
+    insertText(text) { inserts += 1; insertRev += 1; return true; },
     submit() { throw new Error('submit exploded'); }
   };
   const client = await mount(propsFor('session-12d', fixture.projectPath, actions));
@@ -695,6 +865,52 @@ for (const mode of ['refuse', 'explode']) {
   await client.unmount();
   chipMode = 'refuse';
   chipDraft = undefined;
+}
+
+// ---- 12h. only the main-pane session may claim (a hidden dock must not) ----
+{
+  const id = nextId();
+  put(fresh(id, { submit: false }));
+  activeSessionId = 'session-visible';
+  const hiddenActions = scriptedActions();
+  const visibleActions = scriptedActions();
+  const hidden = await mount(propsFor('session-hidden-dock', fixture.projectPath, hiddenActions));
+  await advance(800);
+  equal('a hidden same-project dock does not claim or write', hiddenActions.calls, []);
+  check('the hidden dock leaves the message for the visible session', existsSync(messageFile(id)));
+
+  const visible = await mount(propsFor('session-visible', fixture.projectPath, visibleActions));
+  await advance(900);
+  equal('the visible main-pane session receives the reference',
+    visibleActions.calls, [['insertText', fixture.text]]);
+  check('the visible session acks the message', !existsSync(messageFile(id)));
+
+  await hidden.unmount();
+  await visible.unmount();
+  activeSessionId = undefined;
+  rmSync(messageFile(id), { force: true });
+}
+
+// ---- 12i. a "successful" insert that changes nothing is never acked --------
+{
+  const id = nextId();
+  put(fresh(id, { submit: false }));
+  let attempts = 0;
+  const actions = {
+    captureInsertion: () => ({ start: 0, end: 0, draftRev: 1 }),
+    insertText() { attempts += 1; return true; },
+    submit() {}
+  };
+  const client = await mount(propsFor('session-stuck-rev', fixture.projectPath, actions));
+  await advance(800);
+  await advance(800);
+  check('an edit that reports success without moving the draft revision is retried',
+    attempts >= 2, `attempts=${attempts}`);
+  check('an edit that leaves the draft revision unchanged is not acknowledged',
+    existsSync(messageFile(id)));
+  rmSync(messageFile(id), { force: true });
+  rmSync(join(inboxDir, `${id}.claim`), { force: true });
+  await client.unmount();
 }
 
 // ---- 13. cleanup -----------------------------------------------------------

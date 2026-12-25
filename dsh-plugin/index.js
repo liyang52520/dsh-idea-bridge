@@ -61,6 +61,8 @@ const MESSAGE_MAX_AGE_MS = 10 * 60 * 1000;
 const MAX_ITEMS = 20;
 /** Claim/ack bodies are tiny JSON objects; anything larger is hostile. */
 const MAX_BODY_BYTES = 64 * 1024;
+/** Longer session ids / project paths in claim headers are truncated (they are diagnostics only). */
+const MAX_CLAIM_HEADER_CHARS = 4096;
 /** Expired-file sweep and handshake heartbeat period. */
 const SWEEP_INTERVAL_MS = 60 * 1000;
 /** Atomic-write attempts; the second exists only for an astronomically unlucky name collision. */
@@ -235,6 +237,42 @@ function claimPath(inboxDir, id) {
 }
 
 /**
+ * The claiming client's provenance, read from the optional headers of
+ * `POST /idea-bridge/claim` (contract §4, v1.4). The client half names the
+ * session and the project it matched, and those two values are written into
+ * the claim marker so the IDEA side can tell whether the session it expected
+ * took the message. A v1.3 client sends neither header; the marker then keeps
+ * its legacy content and the IDEA side simply has no provenance to check.
+ *
+ * Header values are diagnostics, never routing input: the Host still claims
+ * ids exactly as before. The project is URI-encoded by the client because
+ * header values are Latin-1 and project paths are not.
+ *
+ * @param req - the claim request.
+ * @returns the (possibly empty) provenance to stamp into the marker.
+ */
+function claimSource(req) {
+  const read = (name) => {
+    const value = req.headers?.[name];
+    return typeof value === "string" && value.length > 0 ? value.slice(0, MAX_CLAIM_HEADER_CHARS) : undefined;
+  };
+  const sessionId = read("x-idea-bridge-session");
+  const encodedProject = read("x-idea-bridge-project");
+  let project;
+  if (encodedProject !== undefined) {
+    try {
+      project = decodeURIComponent(encodedProject);
+    } catch {
+      project = undefined;
+    }
+  }
+  return {
+    ...(sessionId === undefined ? {} : { sessionId }),
+    ...(project === undefined || project.length === 0 ? {} : { project }),
+  };
+}
+
+/**
  * List the inbox without consuming it: `createdAt` ascending, live files only,
  * at most {@link MAX_ITEMS} entries. Each entry is the file's own JSON object,
  * passed through unchanged so every contract field survives verbatim.
@@ -275,7 +313,7 @@ async function readPending(inboxDir) {
  * nothing to deliver and the marker would be garbage. A request that cannot
  * even create the inbox claims nothing — the caller retries on its next poll.
  */
-async function claimMessages(ctx, inboxDir, ids) {
+async function claimMessages(ctx, inboxDir, ids, source = {}) {
   const claimed = [];
   try {
     await ensureDir(inboxDir);
@@ -295,7 +333,13 @@ async function claimMessages(ctx, inboxDir, ids) {
       continue;
     }
     try {
-      await writeFile(marker, `${process.pid}\n${Date.now()}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+      /*
+       * v1.4 marker: JSON with the claiming session and project, so a claim is
+       * auditable. v1.0-v1.3 markers were `<pid>\n<at>\n`; the IDEA side still
+       * reads those (it just cannot check provenance).
+       */
+      const markerBody = `${JSON.stringify({ pid: process.pid, at: Date.now(), ...source })}\n`;
+      await writeFile(marker, markerBody, { encoding: "utf8", mode: 0o600, flag: "wx" });
     } catch (error) {
       if (error?.code !== "EEXIST") warn(ctx, error);
       continue;
@@ -306,9 +350,15 @@ async function claimMessages(ctx, inboxDir, ids) {
 }
 
 /**
- * Delete the named messages and their claim markers, idempotently: a missing
- * file is not an error, and an id with no file left counts as nothing removed
- * (contract §4). Returns the number of ids that had at least one file removed.
+ * Consume the named messages, idempotently: a missing file is not an error, and
+ * an id with no file left counts as nothing removed (contract §4). Returns the
+ * number of message files removed.
+ *
+ * The claim marker is deliberately KEPT (v1.4): it is the receipt that records
+ * which session and project took the message, and the IDEA side reads it after
+ * delivery to prove the reference did not land in another project's session.
+ * The 60s sweeper reclaims receipts older than 10 minutes, so they cannot
+ * accumulate without bound.
  */
 async function removeMessages(ctx, inboxDir, ids) {
   let removed = 0;
@@ -316,22 +366,19 @@ async function removeMessages(ctx, inboxDir, ids) {
   for (const id of ids) {
     if (seen.has(id)) continue;
     seen.add(id);
-    let deleted = false;
-    for (const target of [messagePath(inboxDir, id), claimPath(inboxDir, id)]) {
-      if (target === undefined) continue;
-      try {
-        await stat(target);
-      } catch {
-        continue;
-      }
-      try {
-        await rm(target, { force: true });
-        deleted = true;
-      } catch (error) {
-        warn(ctx, error);
-      }
+    const target = messagePath(inboxDir, id);
+    if (target === undefined) continue;
+    try {
+      await stat(target);
+    } catch {
+      continue;
     }
-    if (deleted) removed += 1;
+    try {
+      await rm(target, { force: true });
+      removed += 1;
+    } catch (error) {
+      warn(ctx, error);
+    }
   }
   return removed;
 }
@@ -487,7 +534,7 @@ export async function apply(ctx) {
           }
           const ids = await readIds(req, res);
           if (ids === undefined) return;
-          sendJson(res, 200, { claimed: await claimMessages(ctx, inboxDir, ids) });
+          sendJson(res, 200, { claimed: await claimMessages(ctx, inboxDir, ids, claimSource(req)) });
         }
       }),
     `idea-bridge: POST ${CLAIM_PATH}`

@@ -207,6 +207,90 @@ window.__ModuleLoader__.load({
       return left === right || left.toLowerCase() === right.toLowerCase();
     }
 
+    /**
+     * Every project root that identifies one session, most authoritative first:
+     * the Workspace the sidebar groups the session under (its `path` is the
+     * `fs.realpath` canon the Host validated the session's header against),
+     * the working directory the Host projects for it, and the session header's
+     * creation `cwd`.
+     *
+     * An EMPTY list means "this session's project is not known yet". That is
+     * not an edge case: a session whose catalog row has not arrived after a
+     * reload, a retained session the Host list omits, and every synthesized
+     * `subagent` row carry no `cwd` at all
+     * (`@deepseek-ai/dsh-api-session-controller`, `projectList()`). Routing
+     * must never turn "unknown" into "any project": doing so delivered other
+     * projects' references into whichever conversation happened to be open.
+     *
+     * @param sessions - the full `useSessions` snapshot (`byId`, `projectionsBySession`).
+     * @param workspaces - the `useWorkspaces` snapshot (`items[].path/sessionIds`).
+     * @param sessionId - the session this dock cell belongs to.
+     * @returns the known project roots (possibly empty).
+     */
+    function sessionProjects(sessions, workspaces, sessionId) {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) return [];
+      const projects = [];
+      const add = (value) => {
+        if (typeof value === 'string' && value.length > 0 && !projects.includes(value)) projects.push(value);
+      };
+      const row = sessions?.byId?.[sessionId];
+      const workspace = Array.isArray(workspaces?.items)
+        ? workspaces.items.find(
+            (item) => Array.isArray(item?.sessionIds) && item.sessionIds.includes(sessionId)
+          )
+        : undefined;
+      add(workspace?.path);
+      add(sessions?.projectionsBySession?.[sessionId]?.values?.workingDirectory);
+      add(row?.projectionValues?.workingDirectory);
+      add(row?.cwd);
+      return projects;
+    }
+
+    /**
+     * The known session project that names the message's `projectPath`, or
+     * undefined. A message without a project path is never routable: the IDEA
+     * side only omits it when the project has no base path, and guessing a
+     * destination for it is exactly the failure this routing exists to prevent.
+     *
+     * The matched identity (not merely a boolean) is returned because it is
+     * also the provenance written into the claim marker: a worktree session's
+     * Workspace path and its projected working directory differ, and the IDEA
+     * side must compare its `projectPath` against the one that actually
+     * matched, or it would report a correct delivery as a mis-delivery.
+     */
+    function matchingProject(projects, item) {
+      if (typeof item.projectPath !== 'string' || item.projectPath.length === 0) return undefined;
+      return projects.find((project) => sameProject(project, item.projectPath));
+    }
+
+    /**
+     * The session shown in the main pane, as published by the workspace
+     * navigation (`uiWorkspace.selection`, persisted as `dsh.sessions.current`).
+     *
+     * DSH keeps the previous session's view (and its dock cell) alive when the
+     * user switches sessions. Every live dock polls, so two sessions of the
+     * same project used to race for a message: a hidden session could claim it
+     * and then have no usable composer to write into, leaving the visible
+     * session's input untouched and the message wedged in `.claim`.
+     * Only the session the user is actually looking at may claim.
+     *
+     * `undefined` means this DSH build does not expose the main selection
+     * (older builds, or the selection is not restored yet). Callers then keep
+     * the old project-only routing instead of stopping delivery.
+     */
+    function currentSessionId() {
+      const ctx = pluginContext;
+      if (ctx === undefined || typeof ctx.get !== 'function') return undefined;
+      try {
+        const selection = ctx.get('uiWorkspace')?.selection?.getSnapshot?.();
+        return typeof selection?.sessionId === 'string' && selection.sessionId.length > 0
+          ? selection.sessionId
+          : undefined;
+      } catch (_error) {
+        return undefined;
+      }
+    }
+
     /** The contract requires `id` and `text`; anything else is not a deliverable message. */
     function isMessage(value) {
       return (
@@ -227,20 +311,18 @@ window.__ModuleLoader__.load({
       const sessionId = props.sessionId;
       const inputActions = props.inputActions;
       const useSessions = props.useSessions;
+      const useWorkspaces = props.useWorkspaces;
       const useInput = props.useInput;
 
       /*
-       * The cwd of this cell's session. `useSessions` is a standard prop of
-       * this slot; the guard keeps the component usable if a future
-       * composition omits it, in which case delivery degrades to "the current
-       * active session" as the contract allows.
+       * The project roots of this cell's session (contract §5.2). Both
+       * `useSessions` and `useWorkspaces` are standard props of this slot; a
+       * composition that omits them leaves the identity unknown, and unknown
+       * means "hold the message", never "deliver it here anyway".
        */
-      const sessionCwd =
-        typeof useSessions === 'function'
-          ? useSessions((state) =>
-              sessionId === undefined ? undefined : state.byId?.[sessionId]?.cwd
-            )
-          : undefined;
+      const sessions = typeof useSessions === 'function' ? useSessions((state) => state) : undefined;
+      const workspaces = typeof useWorkspaces === 'function' ? useWorkspaces((state) => state) : undefined;
+      const projects = sessionProjects(sessions, workspaces, sessionId);
 
       /*
        * The draft text the user already typed. The insertion must never wipe it
@@ -251,8 +333,8 @@ window.__ModuleLoader__.load({
 
       const actionsRef = React.useRef(inputActions);
       actionsRef.current = inputActions;
-      const cwdRef = React.useRef(sessionCwd);
-      cwdRef.current = sessionCwd;
+      const projectsRef = React.useRef(projects);
+      projectsRef.current = projects;
       const draftRef = React.useRef(draft);
       draftRef.current = draft;
 
@@ -274,6 +356,9 @@ window.__ModuleLoader__.load({
         let claimUnavailable = false;
         /** The degradation warning is emitted once per mount, never per tick. */
         let claimDegradationWarned = false;
+        /** The two "held on purpose" diagnostics are emitted once per mount. */
+        let identityWarned = false;
+        let composerWarned = false;
         let interval;
 
         /** Acknowledge everything written so far; a failure leaves it queued for the next tick. */
@@ -300,17 +385,34 @@ window.__ModuleLoader__.load({
          * nothing and is retried on the next tick — except the two permanent
          * answers below, which mean the route does not exist at all.
          */
-        const claim = async (ids) => {
+        const claim = async (ids, project) => {
           if (ids.length === 0) return;
           if (claimUnavailable) {
             for (const id of ids) held.add(id);
             return;
           }
+          /*
+           * `x-idea-bridge-session`/`x-idea-bridge-project` record WHO claimed
+           * each message in `<id>.claim` (contract §4, v1.4). The IDEA side
+           * reads that marker and can therefore tell "the session I expected
+           * took it" from "another project's session took it" — the silent
+           * mis-delivery this bridge must never present as success.
+           */
+          const headers = {
+            'content-type': 'application/json',
+            accept: 'application/json'
+          };
+          if (typeof sessionId === 'string' && sessionId.length > 0) {
+            headers['x-idea-bridge-session'] = sessionId;
+          }
+          if (typeof project === 'string' && project.length > 0) {
+            headers['x-idea-bridge-project'] = encodeURIComponent(project);
+          }
           const response = await fetch(CLAIM_URL, {
             method: 'POST',
             credentials: 'same-origin',
             cache: 'no-store',
-            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            headers,
             body: JSON.stringify({ ids })
           });
           if (response.status === 404 || response.status === 405) {
@@ -349,32 +451,68 @@ window.__ModuleLoader__.load({
             if (!response.ok) return;
             const payload = await response.json();
             const items = Array.isArray(payload?.items) ? payload.items : [];
-            const cwd = typeof cwdRef.current === 'string' ? cwdRef.current : undefined;
+            const projects = Array.isArray(projectsRef.current) ? projectsRef.current : [];
+            const visibleSessionId = currentSessionId();
             const candidates = [];
+            const matchedProjects = new Map();
+            let identityUnknown = false;
+            let composerNotReady = false;
             for (const item of items) {
               if (!isMessage(item) || settled.has(item.id)) continue;
               /*
-               * Strict routing (contract §5.2): a message is delivered only to
-               * the session whose cwd names its project. An `@/abs/path` chip
-               * only resolves against the session's own workspace, so handing
-               * it to a session showing a different project would produce a
-               * reference the agent cannot read. When no session matches, this
-               * plugin deliberately delivers nothing — the IDEA side owns that
-               * outcome and reports it (it watches its own inbox file and says
-               * "DSH has no session for project X" instead of failing silently).
+               * Strict routing (contract §5.2, v1.4): deliver only to a session
+               * whose known project names the message's `projectPath`. An
+               * `@/abs/path` chip only makes sense inside the session's own
+               * workspace. Two ways out, both fail closed:
+               *   - the session's project is unknown -> hold the message; the
+               *     next tick will route it once the catalog arrives (the IDEA
+               *     side waits 3.5s before reporting "no session");
+               *   - the projects differ -> never claim, never ack.
+               * "Unknown -> deliver to whatever is open" is what used to send
+               * an IDEA project's reference into a different workspace.
                */
-              if (
-                cwd !== undefined &&
-                cwd.length > 0 &&
-                typeof item.projectPath === 'string' &&
-                item.projectPath.length > 0 &&
-                !sameProject(cwd, item.projectPath)
-              ) {
+              if (projects.length === 0) {
+                identityUnknown = true;
+                continue;
+              }
+              const matchedProject = matchingProject(projects, item);
+              if (matchedProject === undefined) continue;
+              /*
+               * A dock cell of an inactive session is still mounted and still
+               * polls. Project equality alone must not let it claim: the
+               * visible composer would stay empty and the hidden claim would
+               * hold the message hostage for its 10-minute sweep.
+               */
+              if (visibleSessionId !== undefined && visibleSessionId !== sessionId) continue;
+              /*
+               * A claim is a promise to write. Never take one while this
+               * composer has no actions face: the old order claimed first and
+               * then returned, which left the message held for nobody while
+               * the IDEA side had already seen `.claim` and reported success.
+               */
+              if (actionsRef.current === undefined) {
+                composerNotReady = true;
                 continue;
               }
               candidates.push(item);
+              matchedProjects.set(item.id, matchedProject);
             }
-            await claim(candidates.filter((item) => !held.has(item.id)).map((item) => item.id));
+            if (identityUnknown && !identityWarned) {
+              identityWarned = true;
+              console.warn(
+                `[dsh-idea-bridge] session "${String(sessionId)}" has no known project yet; holding pending references instead of delivering them to this conversation.`
+              );
+            }
+            if (composerNotReady && !composerWarned) {
+              composerWarned = true;
+              console.warn(
+                `[dsh-idea-bridge] session "${String(sessionId)}" has no composer actions yet; holding pending references instead of claiming them.`
+              );
+            }
+            await claim(
+              candidates.filter((item) => !held.has(item.id)).map((item) => item.id),
+              candidates.length === 0 ? undefined : matchedProjects.get(candidates[0].id)
+            );
             for (const item of candidates) {
               if (cancelled) return;
               /*
@@ -384,7 +522,7 @@ window.__ModuleLoader__.load({
                */
               if (!held.has(item.id) || settled.has(item.id)) continue;
               const actions = actionsRef.current;
-              if (actions === undefined) return;
+              if (actions === undefined) continue;
               try {
                 /*
                  * Insert, never replace (contract §5.3): the user's own typing is
@@ -435,9 +573,24 @@ window.__ModuleLoader__.load({
                  * `kind` is the optional contract-v1.2 hint (older IDEA plugins
                  * omit it -> treated as a file, unchanged behaviour).
                  */
+                const beforeReferenceRev = insertion.draftRev;
                 const chipped = insertReferenceChip(insertion, sessionId, item);
                 if (!chipped && actions.insertText(plainText(item), insertion) !== true) {
                   throw new Error('composer rejected the insertion');
+                }
+                /*
+                 * An "applied" edit only counts once the shell's draft revision
+                 * actually moved. Reporting success and acking a message whose
+                 * draft did not change is the "IDEA says sent, composer does
+                 * nothing" failure this bridge must never produce again.
+                 */
+                const afterInsertion = collapse();
+                if (
+                  afterInsertion === undefined ||
+                  (typeof beforeReferenceRev === 'number' &&
+                    afterInsertion.draftRev === beforeReferenceRev)
+                ) {
+                  throw new Error('composer draft did not change after insertion');
                 }
                 /*
                  * The content is in the composer now. Record it BEFORE anything
@@ -502,7 +655,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots'],
+      inject: ['slots', 'uiWorkspace'],
       apply(ctx) {
         // Kept for the chip path: the dock component reaches the session scope
         // through this context (contract §5.3).

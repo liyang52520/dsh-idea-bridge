@@ -129,7 +129,12 @@ const age = (path, ms) => { const t = (Date.now() - ms) / 1000; utimesSync(path,
   equal('the other instance is refused', (await claimIds([id])).body, { claimed: [] });
   equal('the refusing instance created no second marker', readdirSync(inboxDir).filter((f) => f === `${id}.claim`).length, 1);
   equal('claim marker mode is 0600', (statSync(claimFile(id)).mode & 0o777).toString(8), '600');
-  equal('claim marker content names a pid', /^\d+\n\d+\n$/.test(readFileSync(claimFile(id), 'utf8')), true);
+  {
+    // Contract §4 v1.4: the marker is JSON (pid + at, plus optional provenance).
+    const marker = JSON.parse(readFileSync(claimFile(id), 'utf8'));
+    equal('claim marker content names a pid',
+      [Number.isInteger(marker.pid), typeof marker.at], [true, 'number']);
+  }
 }
 
 // ---- 5. claim of an id whose .json vanished ------------------------------
@@ -164,8 +169,9 @@ const age = (path, ms) => { const t = (Date.now() - ms) / 1000; utimesSync(path,
   put(orphan);
   await claimIds([orphan]);
   rmSync(jsonFile(orphan)); // message swept away, marker orphaned
-  equal('ack of an orphan marker removes it and counts once', (await ackIds([orphan])).body, { ok: true, removed: 1 });
-  check('orphan marker deleted', !existsSync(claimFile(orphan)));
+  equal('ack of an orphan marker removes nothing (receipts are swept by mtime)', (await ackIds([orphan])).body, { ok: true, removed: 0 });
+  check('orphan marker kept as a receipt until the sweeper reclaims it', existsSync(claimFile(orphan)));
+  rmSync(claimFile(orphan), { force: true });
 
   const never = nextId();
   put(never);
@@ -231,7 +237,8 @@ const age = (path, ms) => { const t = (Date.now() - ms) / 1000; utimesSync(path,
     JSON.stringify(outcomes) === '[1,0]' || JSON.stringify(outcomes) === '[0,1]' || JSON.stringify(outcomes) === '[1,1]',
     JSON.stringify(outcomes));
   await ackIds([id]);
-  check('no files survive the race cleanup', !existsSync(jsonFile(id)) && !existsSync(claimFile(id)));
+  check('the message is gone after the race cleanup', !existsSync(jsonFile(id)));
+  rmSync(claimFile(id), { force: true });
 }
 
 // ---- 10b. read-only inbox: claim must degrade, not throw -----------------

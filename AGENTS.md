@@ -11,7 +11,7 @@
 
 投递方式是往 `$DSH_HOME/idea-bridge/inbox` 写一个很小的 JSON 文件（原子写、0600），
 由同仓库的 DSH 侧插件 `dsh-plugin/`（npm 包名仍为 `@local/dsh-idea-bridge`）读取并写进 composer。
-**字段级契约见 [`docs/idea-bridge-contract.md`](docs/idea-bridge-contract.md)（v1.3，冻结）**——
+**字段级契约见 [`docs/idea-bridge-contract.md`](docs/idea-bridge-contract.md)（v1.4，冻结）**——
 改任何一侧的字段都必须同步改契约并在两侧同时改。
 
 ## Build & Test
@@ -34,7 +34,7 @@ cd idea-plugin
   -PlocalIdePath="/Applications/IntelliJ IDEA.app/Contents"
 ```
 
-产物：`idea-plugin/build/distributions/dsh-idea-plugin-<version>.zip`（当前 2.1.4）
+产物：`idea-plugin/build/distributions/dsh-idea-plugin-<version>.zip`（当前 2.2.0）
 
 沙箱提示：Gradle 必须写 `~/.gradle`（wrapper 锁、依赖缓存、toolchain）。若会话是
 workspace-write 沙箱，这条命令会被拒；需要 danger-full-access。
@@ -128,14 +128,17 @@ IDEA: Ctrl+Alt+K（或项目树右键发送路径）
   → IdeaBridge.send（SelectionPayload.json，临时文件 + ATOMIC_MOVE，0600）
   → $DSH_HOME/idea-bridge/inbox/<uuid>.json
 DSH: host 半 GET /idea-bridge/pending（不消费）
-  → client 半**严格路由**：只挑 cwd 与 projectPath 相同的会话，其余跳过且不 ack
-  → POST /idea-bridge/claim（原子领取，防双实例重复投递）
+  → client 半**严格路由（失败关闭）**：会话项目身份 = Workspace.path / 投影 workingDirectory / cwd
+    任一；身份**未知时不领取、不投递**（等下一轮），已知但不等于 projectPath 则跳过且不 ack
+  → POST /idea-bridge/claim（原子领取，防双实例重复投递；带 session/project 来源头）
   → 插入到光标处（绝不覆盖已有草稿；文件/目录都优先插入引用 chip——文件 appearance=file，
     目录 appearance=folder（文件夹 chip）——失败退回纯文本；必要时补分隔空格）
   → submit=true 时再 inputActions.submit()（默认 false＝只填草稿）
-  → POST /idea-bridge/ack {ids:[...]} → 删除 <id>.json 与 <id>.claim（幂等）
-IDEA: 盯自己的消息文件 ≤3.5s 判定结果 —— .claim 出现=已领取、.json 消失=已投递、
-  超时仍在=没有匹配会话（撤回文件 + 剪贴板 + 气泡报错）
+  → POST /idea-bridge/ack {ids:[...]} → 删除 <id>.json（幂等）；<id>.claim 作为领取回执保留，
+    供 IDEA 侧核对项目，10 分钟后由 sweeper 回收
+IDEA: 盯自己的消息文件 ≤3.5s —— **只有 .json 消失（ack）才算已发送**；.claim 出现但未消失
+  =领取未确认（警告+剪贴板）；claim 里的 project 与 projectPath 不符=错投（警告+剪贴板）；
+  超时无 claim=没有匹配会话（撤回文件 + 剪贴板 + 气泡报错）
 ```
 
 ## 重要约束（不要违反）
@@ -151,7 +154,12 @@ IDEA: 盯自己的消息文件 ≤3.5s 判定结果 —— .claim 出现=已领�
 5. DSH 侧路由必须声明 `auth: "required"`（DSH 0.2.2-rc.2 起 `webServer.register` 默认即
    `required`），由 WebServer 完成 Host/Origin 与浏览器会话认证；**不要再用已移除的
    `connection.requestRejection`**。并沿用 `ctx.effect(() => ctx.webServer.register(...))`
-   的注册方式。
+  的注册方式。
+6. **路由失败必须关闭**：会话项目未知（Workspace/投影/cwd 都拿不到）、消息 `projectPath` 缺失、
+   composer actions 不可用时，client **一律不领取**。旧行为"未知就投给当前打开的会话"正是
+   A 项目引用跑进 B 工作区会话的路径。
+7. **只有 ack 能报"已发送"**：`.claim` 只说明某个会话领走了消息，不说明写进了 composer。
+   IDEA 侧的成功判定必须是 `.json` 消失；claim 里的 `project` 与 `projectPath` 不符要报错投。
 
 ## Key Paths / Files
 
@@ -159,7 +167,7 @@ IDEA: 盯自己的消息文件 ≤3.5s 判定结果 —— .claim 出现=已领�
 | -------------------------------------------- | ------------------------------------------------ |
 | `$DSH_HOME/idea-bridge/location.json`        | DSH 侧握手文件（`inboxDir`、pid、心跳 updatedAt） |
 | `$DSH_HOME/idea-bridge/inbox/<uuid>.json`    | 一条待投递消息（契约 §3）                        |
-| `docs/idea-bridge-contract.md`               | 冻结的字段级契约 v1.3                            |
+| `docs/idea-bridge-contract.md`               | 冻结的字段级契约 v1.4                            |
 | `docs/updatePlugins.xml`                     | 给 IDEA 的索引（Pages 站点根；workflow 维护） |
 | `docs/downloads/`                            | Pages 上托管的插件 zip（只保留最新一版） |
 | `updatePlugins.xml`                          | 索引副本（raw 备用） |
@@ -188,17 +196,20 @@ IDEA: 盯自己的消息文件 ≤3.5s 判定结果 —— .claim 出现=已领�
    或 DSH 没重启；按 `dsh-plugin/README.md` 检查 link（路径应为
    `link:/Users/liyang/IdeaProjects/dsh-idea-bridge/dsh-plugin`）。
 2. **收件箱里有没有文件**：`ls -l ~/.dsh/idea-bridge/inbox/`。
-   - 文件**还在、也没有 `.claim`** → 没有会话的工作目录等于该消息的 `projectPath`
-     （严格路由就是这样，**不是 bug**）：在 DSH 里打开该项目，或在 IDEA 设置里改回投给当前会话。
-   - 文件在但 DSH 页面没反应，且**有 `.claim`** → 客户端半领了但投递失败，看 DSH 控制台。
+   - 文件**还在、也没有 `.claim`** → 没有会话的项目等于该消息的 `projectPath`，或者打开着的
+     会话项目身份还没加载（DSH 刚重载）。严格路由**失败关闭**：未知也不投。在 DSH 里打开该
+     项目后重发。
+   - 文件在但 DSH 页面没反应，且**有 `.claim`** → 客户端半领了但没写进 composer（或没 ack）；
+     看 `.claim` 里的 `sessionId`/`project` 和 DSH 控制台。
 3. **路由是否活着**：`curl -i http://127.0.0.1:<port>/idea-bridge/pending` 返回 401 是正常的
    （闸门要求页面的同源 cookie）；返回 404 说明 host 半没注册。
 4. **IDEA 侧**：`Settings → Tools → DeepSeek Harness Bridge` 里会显示解析到的收件箱目录与
    "DSH bridge detected/not detected"。
 5. **DSH_HOME 不一致**：DSH 侧与 IDEA 侧各自解析 `$DSH_HOME`（默认 `~/.dsh`）。
    不等时以 `location.json` 为准；也可以在设置里直接覆盖收件箱目录。
-6. **投递结果判定**：IDEA 侧写完后会盯自己的文件 ≤3.5s（`.claim` 出现=已领取、`.json` 消失
-   =已投递、超时=无匹配会话）。看到"没有工作目录为项目 X 的会话"就是第 2 条的情形。
+6. **投递结果判定**：IDEA 侧写完后会盯自己的文件 ≤3.5s。只有 `.json` 消失（ack）才提示
+   "已发送"；有 `.claim` 但文件未消失 = "领取未确认"；claim 的 `project` 与本次项目不符 =
+   "错投"（会明确提示进了哪个项目）；超时无 claim = 无匹配会话。
 
 ### 选中了代码，但发出去只有文件、没有行号
 
@@ -227,5 +238,20 @@ IdeView**，所以编辑器里 `e.getData(LangDataKeys.IDE_VIEW) != null` 同样
   约 1.2s 后看到消息仍在就撤回（日志 `no session claimed`）。三条路由现改用
   `auth: "required"` 交给 WebServer 认证；在 0.3.0-rc.2 上实测 inbox 消息约 120ms 内被
   claim 并 ack。
+- **已修复（2026-12-23，v2.2.0 / 契约 v1.4）**：IDEA 提示"已发送"但 DSH 没显示、引用却出现在
+  另一个工作区的会话里。两个叠加缺陷：① client 的严格路由是**失败开放**的（"cwd 未知 → 照常
+  投递"，契约 v1.3 原文如此），于是一次页面 reload、会话目录尚未加载、或一个没有 `cwd` 的
+  subagent 会话行，都会把**任意项目**的消息领走并插进当前打开的会话；② IDEA 把 `.claim` 当成功，
+  领取后没写进 composer（例如 composer actions 还没就绪）也报"已发送"。现在：项目未知一律扣住
+  不领取；身份取 Workspace.path / 投影 workingDirectory / cwd 任一；claim 带
+  `x-idea-bridge-session`/`x-idea-bridge-project` 并写进 `<id>.claim`（JSON）；IDEA 只有 ack
+  才算成功，项目不符报"错投"。
+- **已修复（2026-12-25，v1.4 client 追加）**：IDEA 提示"成功"但 DSH 输入框无反应。
+  DSH 切走会话后旧会话的 `conversation.input.dock` 仍挂载并轮询；仅按 `projectPath` 匹配时
+  同项目的**隐藏**会话会先 claim（它的 composer 已不可用），消息卡在 `.claim`。现在只有
+  `uiWorkspace.selection.getSnapshot().sessionId`（当前主会话，`dsh.sessions.current`）
+  等于本 `sessionId` 的 dock 才能 claim；client `inject` 多了 `uiWorkspace`。另外插入后必须
+  观察到 `draftRev` 变化才 `settled`/ack，`insertText` 说 "applied" 但什么都没改就不 ack。
+  活体复现/验证命令思路与证据见 `docs/verification.md` 的「v1.4 追加（2026-12-25）」。
 - Windows/Linux 与 `focusDsh` 的非 macOS 行为未验证。
 - 独立验证报告与可复现脚本见 `docs/verification.md` 与 `docs/verification/`（`run-all.sh`）。

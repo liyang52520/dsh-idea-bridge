@@ -75,6 +75,26 @@
 
     <change-notes><![CDATA[
         <h3>English / 中文</h3>
+        <h4>v2.2.0</h4>
+        <ul>
+            <li><b>Fix: "sent" could mean the reference went into another workspace's
+            conversation.</b> The DSH-side routing used to treat an unknown session project as
+            "deliver here", so a reload, a not-yet-loaded session list, or a session row without a
+            <code>cwd</code> could hand any project's reference to whichever conversation was open
+            — and IDEA reported success because the message had merely been claimed. Routing now
+            fails closed (unknown project = hold, never claim), resolves the project from the
+            Workspace path / projected working directory / <code>cwd</code>, and records the
+            claiming session and project in the claim marker. "Sent" is now shown only after
+            DeepSeek Harness confirms the write (ack); a claim from a different project is reported
+            as a mis-delivery instead of success. Requires the matching <code>dsh-plugin/</code>
+            (contract v1.4).<br/>
+            <b>修复：提示"已发送"但引用进了另一个工作区的会话。</b>DSH 侧路由过去把"会话项目
+            未知"当成"投给当前会话"，于是一次重载、会话列表还没加载、或没有 <code>cwd</code>
+            的会话行，都会把任意项目的引用插进当前打开的会话；IDEA 又把"已被领取"当成功。
+            现在路由失败关闭（项目未知就扣住、绝不领取），项目身份取 Workspace 路径 / 投影工作
+            目录 / <code>cwd</code> 任一，领取标记里记录领取会话与项目；只有 DSH 确认写入（ack）
+            才提示"已发送"，领取项目不符会明确提示"错投"。需要配套的 DSH 侧插件（契约 v1.4）。</li>
+        </ul>
         <h4>v2.1.4</h4>
         <ul>
             <li><b>Folders are sent in DSH's own directory syntax.</b> A folder reference now ends

@@ -1,4 +1,4 @@
-# IDEA ⇄ DSH 桥接契约 v1.3（冻结）
+# IDEA ⇄ DSH 桥接契约 v1.4（冻结）
 
 > 版本历史：v1.0 只有 `pending` + `ack` 两条路由，client 无单飞 → 双标签页/双会话会重复投递（见
 > `docs/verification.md` D2）。v1.1 新增 `claim` 做原子领取，并规定**跨版本降级**行为（D6）。
@@ -11,6 +11,16 @@
 > 不可按文件打开），失败再退回带斜杠的纯文本。消息形状与 `version` 都不变：v1.2 的 IDEA 插件
 > （目录 `text` 无斜杠）仍被新 client 归一化后投递，v1.3 的 `text` 在旧 client 里只是纯文本，
 > 发送后同样会按文件夹渲染。
+> v1.4 修两个"看起来成功、实际错了"的缺陷：① client 的严格路由改为**失败关闭**——会话项目
+> **未知时绝不领取**（旧行为是"未知就投给当前打开的会话"，正是把 A 项目引用送进 B 工作区会话的
+> 路径）；项目身份也从只看 `cwd` 扩为 Workspace `path` / 投影 `workingDirectory` / `cwd` 任一。
+> ② IDEA 侧只有 **ack（消息文件消失）** 才算"已发送"；`claim` 只是"被领走"，并且 v1.4 的
+> `claim` 请求携带 `x-idea-bridge-session` / `x-idea-bridge-project`，host 写进 `<id>.claim`
+> （JSON），IDEA 侧据此识别"被别的项目的会话领走"（错投）。消息文件形状不变，`version` 仍为 1。
+> v1.4 追加（2026-12-25，不改消息/路由字段）：DSH 会保留被切走的会话视图，同项目的隐藏
+> dock 仍会轮询。现在只有 `uiWorkspace.selection` 指向的**当前主会话**可以 claim；并且
+> 插入后 `draftRev` 必须真的变化才 ack（未见变化按失败重试）。这是 client 行为约束，
+> 线格式没有变化。
 
 目标：IDEA 插件按下快捷键 → 文本出现在**用户已经开着的** DSH（桌面客户端或浏览器页面）的输入框里并提交。
 DSH 不再由 IDEA 插件启动。
@@ -93,32 +103,55 @@ DSH 升级指南 `connection-page-peer`）。页面同源 fetch 自带会话凭�
 
 - `GET /idea-bridge/pending`
   → `200 {"items":[<消息文件内容>...]}`，**不消费**。按 `createdAt` 升序，最多 20 条；丢弃超过 10 分钟的。
-- `POST /idea-bridge/claim`，body `{"ids":["...","..."]}`
+- `POST /idea-bridge/claim`，body `{"ids":["...","..."]}`，可选请求头
+  `x-idea-bridge-session: <sessionId>` 与 `x-idea-bridge-project: <URI 编码的项目根>`
   → `200 {"claimed":["..."]}`。**原子领取**：host 对每个 id 以 `O_CREAT|O_EXCL` 创建
   `<inboxDir>/<id>.claim` 标记文件，只有创建成功的 id 才算领取成功并出现在 `claimed` 里；
   已被别的实例（另一个标签页 / 另一个 DSH 进程）领走的 id 不出现在结果里。
   客户端**只能投递自己领取成功的 id**，因此同一条消息永远不会被两个 UI 实例各投一次。
   幂等：对同一个 id 重复 claim 只有第一次成功。
+  标记文件是 JSON（v1.4）：
+  `{"pid":53158,"at":1798000000000,"sessionId":"session-…","project":"/Users/…/foo"}`
+  ——`sessionId`/`project` 只有在请求头里给出时才存在，旧版标记是 `<pid>\n<at>\n` 两行文本。
+  来源字段**只用于排障与错投核对**，不参与领取判定；读取方必须同时兼容两种标记。
 - `POST /idea-bridge/ack`，body `{"ids":["...","..."]}`
-  → `200 {"ok":true,"removed":2}`，删除 `<id>.json` 与 `<id>.claim`（幂等，缺失不算错）。
+  → `200 {"ok":true,"removed":2}`，删除 `<id>.json`（幂等，缺失不算错）。**`<id>.claim` 不删**
+  （v1.4）：它是领取回执，IDEA 侧在消息消失后仍要读它核对项目；由下面的 10 分钟清理回收。
 - 其余方法 → 405；未注册路径 → 交给既有 fallback。
 
-`.claim` 标记文件由 host 的清理定时器按 mtime 一并回收（超过 10 分钟），
-防止客户端领取后崩溃导致消息永远卡住。
+`.claim` 标记文件（含已 ack 的回执）由 host 的清理定时器按 mtime 回收（超过 10 分钟），
+防止客户端领取后崩溃导致消息永远卡住，也避免回执无限堆积。
 
 ## 5. 客户端半行为
 
 注入 `conversation.input.dock`（`id: "idea-bridge"`，`order` 取一个不冲突的值），组件接收
 `sessionId`、`inputActions`（`captureInsertion()` / `insertText(text, span)` / `submit()`）
-与 `useInput`（读 `state.draft`），按以下顺序：
+、`useInput`（读 `state.draft`）、`useSessions` 与 `useWorkspaces`（读会话身份），按以下顺序：
 
 1. 仅在 `document.visibilityState === "visible"` 时轮询，间隔 400ms（首次启动延迟 300ms）。
 2. 对每条 item：
-   - **严格路由**：若本会话的 cwd 可知且与 `projectPath` 不一致 → **跳过，永不投递**，也不 ack。
-     理由：`@/绝对路径#Lxx` 这类引用只有在会话自己的工作区里才能被 agent 解析，投给别的项目会话
-     等于送进去一个读不到的引用。**没有匹配会话时本插件什么都不做，由 IDEA 侧负责报错**
-     （见 §6「投递结果判定」），绝不允许"看起来成功、实际没人接"。
-   - 匹配 → `POST /idea-bridge/claim` 领取；**只有领取成功（`held`）的 id 才允许投递**。
+   - **严格路由（失败关闭，v1.4）**：本会话的**项目身份**取以下三者中任一（按优先级）——
+     `useWorkspaces` 里包含本 `sessionId` 的 Workspace 的 `path`、`useSessions` 投影的
+     `workingDirectory`、会话行的 `cwd`。
+     - **三者都不可得 = 身份未知** → **本轮不领取、不投递、不 ack**，留给下一轮（DSH 刚重载时
+       会话目录通常几百毫秒内到达）。**绝不允许"未知就投给当前打开的会话"**——旧行为正是把
+       A 项目的引用送进 B 工作区会话的路径。
+   - 已知且与 `projectPath` 不一致 → **跳过，永不投递**，也不 ack；`projectPath` 缺失/为空
+     的消息同样不投递。
+     - 理由：`@/绝对路径#Lxx` 这类引用只有在会话自己的工作区里才能被 agent 解析，投给别的项目
+       会话等于送进去一个读不到的引用。**没有匹配会话时本插件什么都不做，由 IDEA 侧负责报错**
+       （见 §6「投递结果判定」），绝不允许"看起来成功、实际没人接"。
+   - **只有当前主会话可以领取（v1.4 追加，2026-12-25）**：DSH 会保留被切走的会话视图及其
+     `conversation.input.dock` cell；旧 dock 仍在每 400ms 轮询。仅按 `projectPath` 匹配时，
+     同项目的隐藏会话可能先 claim（但其 composer 已不可见/不可用，消息卡在 `.claim`，用户
+     眼前的输入框毫无反应）。所以还要求 `sessionId === uiWorkspace.selection.getSnapshot().sessionId`
+     （DSH 的当前主会话，localStorage 键 `dsh.sessions.current`）。`uiWorkspace` 是 client
+     模块的 inject 依赖；若旧版 DSH 没有这个 selection API，则回退到仅项目匹配的旧行为，
+     不因升级停摆。
+   - 匹配且 `inputActions` 可用 → `POST /idea-bridge/claim` 领取；**只有领取成功（`held`）的 id
+     才允许投递**。没有 composer actions 时**不领取**（旧代码先领取再放弃，IDEA 侧只看到
+     `.claim` 就会误报"已发送"）。领取请求带 `x-idea-bridge-session` /
+     `x-idea-bridge-project`（URI 编码），host 写进 `<id>.claim`。
    - **投递方式是"插入"，不是"覆盖"**（§5.3）：`captureInsertion()` 取光标位置（若有选区则
      折叠到选区末尾，**绝不删除用户已选中的文字**）。**禁止使用 `setDraft()`**——它的语义是
      整体替换草稿，会清掉用户已经输入的内容。
@@ -144,14 +177,21 @@ DSH 升级指南 `connection-page-peer`）。页面同源 fetch 自带会话凭�
      两条路径都失败才算这一轮失败（不 settled、不 ack，下一轮重试）。
    - 分隔规则：若插入点前面有字符且不是空白 → 先单独插入一个空格（chip 与纯文本都要），
      再放引用；草稿为空或插入点在位置 0 → 不补。绝不产生双空格。
+   - **插入成功必须让 `draftRev` 真的变化**：chip / `insertText` 返回成功后再调一次
+     `captureInsertion()`；若 revision 没离开插入前的值，说明这次 "applied" 没改动 composer，
+     不能 `settled`、不能 ack，按失败在下一轮重试。否则就是"IDEA 已成功、输入框无反应"。
    - **插入成功后立即记 `settled`**，然后再尝试 `submit()`；`submit` 抛错也必须只吞掉错误、
      **绝不回退 `settled`**（否则下一轮会重复插入同一个引用，草稿里堆出多个 chip）。
      提交失败时引用留在草稿里，用户自己回车即可。
-   - 成功后 `POST /idea-bridge/ack` 带上已消费的 id。
+   - 上述成功（含 revision 变化）后 `POST /idea-bridge/ack` 带上已消费的 id。
 3. 渲染上不得遮挡 composer：该 dock 组件默认渲染 `null` 或一个不占位的状态点。
 4. **跨版本降级（不得静默停摆）**：若 `claim` 返回 404/405（对方是 v1.0 host，没有这条路由），
    client 必须退回 v1.0 语义——跳过 claim 直接投递，并且至少给出一次可见的一次性提示。
    任何"领取失败"都不得让消息永远躺在收件箱里而用户毫无感知。
+   v1.4 的来源头/JSON 标记对旧版是**纯增量**：v1.4 client + v1.3 host → host 忽略未知请求头，
+   写旧的两行文本标记；v1.3 client + v1.4 host → 标记没有 `sessionId`/`project`。这两种混合
+   状态的投递仍能成功（IDEA 按 ack 报 `DELIVERED`），只是**无法核对来源**；v1.3 client 仍然
+   是失败开放路由，必须把 client 一起升级才算修掉错投。
 
 ## 6. IDEA 侧对外行为
 
@@ -161,12 +201,19 @@ DSH 升级指南 `connection-page-peer`）。页面同源 fetch 自带会话凭�
   目录没有行号，文本带尾随斜杠（`@/path/to/folder/ `），在 DSH 里显示为文件夹 chip。
 - **默认只填草稿**（`submit = false`）：引用放进 DSH 输入框，用户自己补话并回车。
   设置里可开启"自动提交"。
-- **投递结果判定（严格路由的配套）**：写入后 IDEA 侧**盯自己那个消息文件**最多 3.5s
-  （不需要任何新接口）：`.claim` 出现 = 已被某个会话领取；`.json` 消失 = 已投递完成；
-  超时仍在 = **没有任何会话匹配该项目** → 撤回消息文件（仅在没有 `.claim` 时）+ 复制到剪贴板 +
-  气泡提示"DeepSeek Harness 里没有工作目录为项目 X 的会话"。
+- **投递结果判定（严格路由的配套，v1.4）**：写入后 IDEA 侧**盯自己那个消息文件**最多 3.5s
+  （不需要任何新接口）。**只有 `.json` 消失（已 ack = 引用确实写进 composer）才报"已发送"**：
+  - `.json` 消失 = 已投递（`DELIVERED`）→ 气泡"已发送"；
+  - `.claim` 是 v1.4 JSON 且 `project` 与消息的 `projectPath` 不一致 = **错投**（`MISROUTED`）→
+    警告"引用进了项目 X 的会话" + 复制到剪贴板，**绝不报成功**；
+  - `.claim` 出现但 `.json` 未消失 = 被领取但未确认写入（`CLAIMED`）→ 警告 + 剪贴板，
+    不撤回（留给对方完成或由 10 分钟清理回收）；
+  - 超时且没有 `.claim` = 没有任何会话匹配该项目（`UNADJUSTED`）→ 撤回消息文件 + 复制到
+    剪贴板 + 气泡"DeepSeek Harness 里没有工作目录为项目 X 的会话"。撤回前逐个文件重看
+    `.claim`，避免把刚被领取的消息删掉。
 - 成功 → 气泡 "已发送"；默认还会 `open dsh://open` 把桌面客户端带到前台（仅 macOS）。
-- **任何**失败（目录不可写、DSH 桥接未安装、无匹配会话）→ 复制 `text` 到剪贴板 + 气泡提示。
+- **任何**失败（目录不可写、DSH 桥接未安装、无匹配会话、错投、领取未确认）→ 复制 `text`
+  到剪贴板 + 气泡提示。
 - 删除：进程管理、JCEF 页面、工具窗口、MCP、评审/快照、Provider 配置、凭据同步、日志解释。
 
 ## 7. 明确不做

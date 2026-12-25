@@ -1,4 +1,4 @@
-# DSH_HOME=/var/folders/g3/mnyb6bnn0cz4z5p006dcnmjr0000gn/T/idea-bridge-claim-XZEvl5
+# DSH_HOME=/var/folders/g3/mnyb6bnn0cz4z5p006dcnmjr0000gn/T/idea-bridge-claim-N2DSQu
 PASS  two concurrent claims: exactly one wins
 PASS  two concurrent claims: both answered 200
 PASS  three concurrent claims over 20 ids partition them exactly
@@ -19,8 +19,8 @@ PASS  missing "ids" -> 400
 PASS  oversized claim body -> 413
 PASS  path-traversal id refused, nothing created
 PASS  no file escaped the inbox
-PASS  ack of an orphan marker removes it and counts once
-PASS  orphan marker deleted
+PASS  ack of an orphan marker removes nothing (receipts are swept by mtime)
+PASS  orphan marker kept as a receipt until the sweeper reclaims it
 PASS  ack of a never-claimed message still removes it
 PASS  never-claimed message deleted
 PASS  repeat ack is idempotent
@@ -35,13 +35,12 @@ PASS  sweeper keeps a fresh marker
 PASS  claim against a missing inbox claims nothing
 PASS  claim recreates the inbox
 PASS  claim/ack race ends in one of the two safe states
-PASS  no files survive the race cleanup
+PASS  the message is gone after the race cleanup
 PASS  claim against a read-only inbox does not throw
 PASS  claim against a read-only inbox grants nothing
 PASS  claim against a read-only inbox leaves no marker
-PASS  rejected claim -> 401 and no marker
-PASS  no marker under the guarded home
+PASS  every bridge route requires authentication
 
 # inbox left: (empty)
 
-# summary: 42 passed, 0 failed
+# summary: 41 passed, 0 failed

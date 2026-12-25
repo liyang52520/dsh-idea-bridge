@@ -35,10 +35,13 @@ object IdeaBridge {
     private const val STALE_AFTER_MILLIS = 10 * 60 * 1000L
 
     /**
-     * 等待 DSH 侧取走消息的上限。DSH 客户端半首个轮询在 300ms、之后每 400ms 一次，
-     * 所以最坏约 0.7s 就有结果；留一点余量，让"已发送"气泡尽快出现。
+     * 等待 DSH 侧**确认写入**（ack，即消息文件消失）的上限。
+     *
+     * 不能只看 `.claim`：领取只证明某个会话把消息拿走了，不证明它写进了 composer。
+     * 因此要等 ack；3.5s 是契约 §6 的值，也给"DSH 刚重载、会话目录还没加载完"留出
+     * 时间——DSH 侧在会话项目未知时会先扣住消息，等目录到达后再路由，绝不乱投。
      */
-    private const val DELIVERY_TIMEOUT_MILLIS = 1200L
+    private const val DELIVERY_TIMEOUT_MILLIS = 3500L
 
     /** 等待期间检查收件箱的间隔。 */
     private const val DELIVERY_POLL_MILLIS = 100L
@@ -62,6 +65,8 @@ object IdeaBridge {
         val inboxDir: Path?,
         /** 是否检测到 DSH 侧桥接插件（握手文件存在）。false 时消息仍会写入，但可能不会被消费。 */
         val bridgeDetected: Boolean,
+        /** 这条消息声明的项目根（`projectPath`）；用于核对领取标记里的项目。 */
+        val projectPath: String? = null,
         /** 本次写入的消息 id（用于判定投递结果）。 */
         val messageId: String? = null,
         /** 本次写入的消息文件；DSH 侧 ack 后会消失。 */
@@ -69,47 +74,66 @@ object IdeaBridge {
         val error: String? = null,
     )
 
-    /** 一条消息的投递结果（严格模式下没人接就要报错，而不是静默）。 */
+    /** 一条消息的投递结果（严格模式下没投递成功就要如实报告，而不是静默）。 */
     enum class Outcome {
-        /** 已被某个会话投递并 ack（文件已删除）。 */
+        /** 已被某个会话写入 composer 并 ack（文件已删除）。**唯一可以宣称"已发送"的结果。** */
         DELIVERED,
 
-        /** 已被某个会话领取（`.claim` 已出现），即正在写进 composer。 */
+        /** 已被某个会话领取，但超时仍没有 ack——不能当成已发送。 */
         CLAIMED,
+
+        /** 领取标记里的项目与消息的 `projectPath` 不一致：引用进了别的项目的会话。 */
+        MISROUTED,
 
         /** 超时仍无人领取；已尝试撤回自己的消息文件。 */
         UNADJUSTED,
     }
 
+    /** `.claim` 标记里记录的领取来源（契约 §4 v1.4；旧版标记没有来源信息）。 */
+    data class ClaimSource(
+        val sessionId: String? = null,
+        val project: String? = null,
+    )
+
+    /** [awaitOutcomes] 的完整结果：聚合结论 + 领取来源（用于日志和"错投到哪"的提示）。 */
+    data class Delivery(
+        val outcome: Outcome,
+        /** 领取消息的会话 id / 项目（能读到来源时）。 */
+        val claimedSessionId: String? = null,
+        val claimedProject: String? = null,
+        /** [Outcome.MISROUTED] 时，消息实际进去的那个项目。 */
+        val foreignProject: String? = null,
+    )
+
     /**
-     * 等待 DSH 侧取走 [result] 描述的那条消息。
+     * 等待 DSH 侧把 [result] 描述的那条消息**写进 composer 并 ack**。
      *
      * 判定完全依赖收件箱里的文件，不需要任何新接口：
-     * - `<id>.claim` 出现 → 被某个会话领取（DSH 侧客户端半正在投递）；
-     * - `<id>.json` 消失 → 已被 ack（投递完成）；
-     * - 超时仍在 → 没有会话匹配这个项目；**只有确认没有 claim 时才撤回文件**，
-     *   否则宁可留给对方投递，避免"已经写进输入框却又报失败"。
+     * - `<id>.json` 消失 → 已被 ack，引用确实写进了输入框（[Outcome.DELIVERED]）；
+     * - `<id>.claim` 出现但文件没消失 → 某个会话领取了却没确认写入（[Outcome.CLAIMED]）；
+     * - 领取标记里的 `project` 与消息的 `projectPath` 不一致（[Outcome.MISROUTED]）；
+     * - 超时仍无人领取 → 没有会话匹配这个项目（[Outcome.UNADJUSTED]），此时才撤回文件。
+     *
+     * 只把 `.claim` 当成功是曾经的缺陷：DSH 侧在会话项目未知时会错误地领取，
+     * 或者在还没有 composer 时就领取，IDEA 却已经提示"已发送"。
      */
-    fun awaitOutcome(result: Result, timeoutMillis: Long = DELIVERY_TIMEOUT_MILLIS): Outcome =
+    fun awaitOutcome(result: Result, timeoutMillis: Long = DELIVERY_TIMEOUT_MILLIS): Delivery =
         awaitOutcomes(listOf(result), timeoutMillis)
 
     /**
-     * [awaitOutcome] 的多条消息版本：一次发送多个文件/文件夹（项目树多选）时，等**全部**
-     * 消息都有结果，并把最坏的结果作为聚合结果返回（有条目没人接就算 [Outcome.UNADJUSTED]）。
+     * [awaitOutcome] 的多条消息版本：一次发送多个文件/文件夹（项目树多选）时等**全部**
+     * 消息都有结果，并按最坏情况聚合：
+     * 错投 > 已领取但未确认 > 无人领取 > 已投递。
      */
-    fun awaitOutcomes(results: List<Result>, timeoutMillis: Long = DELIVERY_TIMEOUT_MILLIS): Outcome {
-        val targets = results.mapNotNull { it.target }.distinct()
-        if (targets.isEmpty()) return Outcome.UNADJUSTED
-        val claims = targets.map { claimPathFor(it) }
+    fun awaitOutcomes(results: List<Result>, timeoutMillis: Long = DELIVERY_TIMEOUT_MILLIS): Delivery {
+        val byTarget = results.mapNotNull { result -> result.target?.let { it to result } }.toMap()
+        val targets = byTarget.keys.toList()
+        if (targets.isEmpty()) return Delivery(Outcome.UNADJUSTED)
         val deadline = System.currentTimeMillis() + timeoutMillis
-        while (System.currentTimeMillis() < deadline) {
-            // 每条消息要么已被领取、要么已消失（被 ack）就算有结果。
-            val allSettled = targets.indices.all { i ->
-                Files.exists(claims[i]) || !Files.exists(targets[i])
-            }
-            if (allSettled) {
-                return if (targets.none { Files.exists(it) }) Outcome.DELIVERED else Outcome.CLAIMED
-            }
+        while (true) {
+            // 唯一真正的成功：每条消息的 .json 都消失了（DSH 已 ack）。
+            if (targets.none { Files.exists(it) }) break
+            if (System.currentTimeMillis() >= deadline) break
             try {
                 Thread.sleep(DELIVERY_POLL_MILLIS)
             } catch (e: InterruptedException) {
@@ -117,30 +141,109 @@ object IdeaBridge {
                 break
             }
         }
-        var withdrawn = false
-        var remaining = false
-        var claimed = false
-        for (i in targets.indices) {
-            if (Files.exists(claims[i])) {
-                claimed = true
+
+        /*
+         * 领取回执在 ack 之后仍然存在（v1.4：ack 只删 .json），所以这里能读到
+         * "消息已被哪个会话/哪个项目领走"，即使消息本身已经投递完成。
+         */
+        val claimed = targets.mapNotNull { target ->
+            readClaimSource(target)?.let { source -> target to source }
+        }
+        /*
+         * 领取来源与消息声明的项目不一致 = 引用进了别的项目的会话。这是必须让用户
+         * 看见的失败，绝不能落到"已发送"分支——即使消息已经被 ack（错误地投递成功）。
+         */
+        val misrouted = claimed.firstOrNull { (target, source) ->
+            val claimedProject = source.project
+            val expected = byTarget[target]?.projectPath
+            claimedProject != null && !expected.isNullOrBlank() && !sameProject(claimedProject, expected)
+        }
+        if (misrouted != null) {
+            val (target, source) = misrouted
+            LOG.warn(
+                "reference ${byTarget[target]?.messageId} was claimed by session ${source.sessionId} " +
+                    "of project ${source.project} (expected ${byTarget[target]?.projectPath})",
+            )
+            return Delivery(
+                outcome = Outcome.MISROUTED,
+                claimedSessionId = source.sessionId,
+                claimedProject = source.project,
+                foreignProject = source.project,
+            )
+        }
+        if (targets.none { Files.exists(it) }) return Delivery(Outcome.DELIVERED)
+        if (claimed.isNotEmpty()) {
+            val (_, source) = claimed.first()
+            LOG.info(
+                "reference ${results.map { it.messageId }} claimed by session ${source.sessionId} " +
+                    "of ${source.project} but not acked within ${timeoutMillis}ms",
+            )
+            return Delivery(Outcome.CLAIMED, source.sessionId, source.project)
+        }
+
+        // 没有人领取：撤回自己的消息文件（有 claim 的绝不撤回，留给对方完成写入）。
+        // 每个文件撤回前再看一眼：客户端可能就在判定的一瞬间领取成功。
+        var lateClaim: ClaimSource? = null
+        for (target in targets) {
+            if (!Files.exists(target)) continue
+            val late = readClaimSource(target)
+            if (late != null) {
+                lateClaim = lateClaim ?: late
                 continue
             }
-            if (!Files.exists(targets[i])) continue
             try {
-                if (Files.deleteIfExists(targets[i])) {
+                if (Files.deleteIfExists(target)) {
                     LOG.info("no session claimed ${results.map { it.messageId }}; withdrew a message file")
-                    withdrawn = true
                 }
             } catch (e: Exception) {
                 LOG.warn("failed to withdraw unused message ${results.map { it.messageId }}", e)
-                remaining = true
             }
         }
-        return when {
-            withdrawn || remaining -> Outcome.UNADJUSTED
-            claimed -> Outcome.CLAIMED
-            else -> Outcome.DELIVERED
+        val claimedLate = lateClaim
+        if (claimedLate != null) {
+            LOG.info(
+                "reference ${results.map { it.messageId }} claimed while reporting; " +
+                    "session ${claimedLate.sessionId} of ${claimedLate.project}",
+            )
+            return Delivery(Outcome.CLAIMED, claimedLate.sessionId, claimedLate.project)
         }
+        return Delivery(Outcome.UNADJUSTED)
+    }
+
+    /**
+     * 读取 `<id>.claim` 里的领取来源。
+     *
+     * v1.4 的标记是 JSON（`{pid, at, sessionId?, project?}`）；v1.0–v1.3 是两行文本
+     * （`<pid>\n<at>\n`）。两者都必须能读：旧 DSH 侧仍会写旧格式，读不出来只说明
+     * "没有来源可核对"，不代表没被领取。
+     */
+    private fun readClaimSource(target: Path): ClaimSource? {
+        val claim = claimPathFor(target)
+        if (!Files.isRegularFile(claim)) return null
+        val text = try {
+            Files.readString(claim, StandardCharsets.UTF_8).trim()
+        } catch (e: Exception) {
+            LOG.debug("failed to read claim marker $claim: ${e.message}")
+            return ClaimSource()
+        }
+        if (!text.startsWith("{")) return ClaimSource()
+        return try {
+            val json = JsonCodec.decodeObject(text)
+            ClaimSource(
+                sessionId = (json["sessionId"] as? String)?.takeIf { it.isNotBlank() },
+                project = (json["project"] as? String)?.takeIf { it.isNotBlank() },
+            )
+        } catch (e: Exception) {
+            LOG.debug("unreadable claim marker $claim: ${e.message}")
+            ClaimSource()
+        }
+    }
+
+    /** 两个项目根是否是同一个（忽略尾部斜杠与大小写，与 DSH 侧 `sameProject` 一致）。 */
+    private fun sameProject(left: String, right: String): Boolean {
+        val a = left.trimEnd('/', '\\')
+        val b = right.trimEnd('/', '\\')
+        return a.equals(b, ignoreCase = true)
     }
 
     private fun claimPathFor(target: Path): Path =
@@ -213,7 +316,14 @@ object IdeaBridge {
                 LOG.warn("atomic move failed, falling back to replace", e)
                 Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING)
             }
-            Result(ok = true, inboxDir = inbox, bridgeDetected = detected, messageId = id, target = target)
+            Result(
+                ok = true,
+                inboxDir = inbox,
+                bridgeDetected = detected,
+                projectPath = selection.projectPath,
+                messageId = id,
+                target = target,
+            )
         } catch (e: Exception) {
             LOG.warn("failed to write selection to $inbox", e)
             Result(ok = false, inboxDir = inbox, bridgeDetected = detected, error = e.message ?: e.javaClass.simpleName)

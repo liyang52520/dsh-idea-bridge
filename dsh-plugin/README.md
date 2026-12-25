@@ -6,7 +6,7 @@
 
 DSH 侧插件，把 IntelliJ IDEA 插件写进 `$DSH_HOME/idea-bridge/inbox` 的消息文件
 投递到**用户已经开着的** DSH 的 composer 里。字段级契约：
-[`../docs/idea-bridge-contract.md`](../docs/idea-bridge-contract.md)（v1.3，冻结）。
+[`../docs/idea-bridge-contract.md`](../docs/idea-bridge-contract.md)（v1.4，冻结）。
 
 本包是纯 ESM JavaScript，**没有构建步骤**：`index.js`/`client.js` 就是最终产物。
 
@@ -143,8 +143,8 @@ ln -sfn /Users/liyang/IdeaProjects/dsh-idea-bridge/dsh-plugin \
    及其中的 `idea-bridge` 行，且不是 failed 状态。
 
 4. **端到端**：IDEA 里选中几行代码按 `Ctrl+Alt+K` → DSH composer 出现
-   `@/绝对/路径/File.kt#L10-20 `；同时 `ls ~/.dsh/idea-bridge/inbox` 恢复为空（`.json` 与
-   `.claim` 都被 ack 删掉）。
+   `@/绝对/路径/File.kt#L10-20 `；同时 `ls ~/.dsh/idea-bridge/inbox` 里消息 `.json` 消失，
+   只留下 `.claim` 领取回执（v1.4，含 `sessionId`/`project`，10 分钟后由清理器回收）。
 
 > DSH 桌面客户端没有稳定可查的日志文件（`~/Library/Logs/DeepSeek Harness` 为空、
 > `~/Library/Application Support/@deepseek-ai/dsh-desktop/` 下也没有 `.log`），所以不要靠
@@ -199,15 +199,18 @@ host 半没跑起来。按顺序检查：
 ### 插件装了、`location.json` 也在，但按 Ctrl+Alt+K 后 composer 没反应
 
 1. **页面不可见时不轮询**（契约 §5.1）：DSH 窗口被切走/最小化时暂停，切回来最多等 1.5s。
-2. **会话不匹配**：消息里的 `projectPath` 与本会话的 cwd 不一致时，client 半**故意跳过、
-   不 claim 也不 ack**，把它留给对应会话；如果开着的那个会话 cwd 与 IDEA 项目路径不同
-   （symlink、大小写差异、`/tmp` vs `/private/tmp`），这条消息会一直留到 10 分钟过期被清掉。
-   在 DSH 里把该会话的工作目录切到 IDEA 打开的项目即可。
+2. **会话不匹配 / 会话项目未知**：client 半的路由是**失败关闭**的（契约 §5.2 v1.4）——
+   本会话的项目身份取 Workspace 快照的 `path`、会话投影的 `workingDirectory`、会话行 `cwd`
+   三者任一；**三者都拿不到时不 claim、不投递**（例如页面刚重载、会话目录还没加载、或一个
+   没有 `cwd` 的 subagent 会话行被打开），等下一轮再试。已知但不等于 `projectPath` 同样
+   **跳过且不 ack**，留给对应会话。如果 IDEA 项目路径与会话工作目录的写法不同（symlink、
+   大小写、`/tmp` vs `/private/tmp`），消息会留到 10 分钟过期；在 DSH 里打开同一个项目重发。
 3. **单飞领取（claim）**：每条消息只能被一个 UI 实例领取。若某个实例领取后崩溃、或
-   `setDraft` 抛错后它一直没再轮询，这条消息会卡在“已领取但未投递”，直到 host 的 60s 清理
+   `insertText` 抛错后它一直没再轮询，这条消息会卡在“已领取但未投递”，直到 host 的 60s 清理
    按 mtime 回收超过 10 分钟的 `<id>.claim` 标记（契约 §4、v1.1）。也就是说：
    `inbox/` 里同时看到 `<id>.json` 与 `<id>.claim` 时，是“有人正在处理”，不是卡死；
-   两个文件都躺着超过 10 分钟才会被自动回收。
+   两个文件都躺着超过 10 分钟才会被自动回收。`.claim` 是 v1.4 JSON，含领取方
+   `sessionId`/`project`，IDEA 侧据此报“领取未确认”或“错投”，不再把 claim 当成功。
 4. **inbox 里有文件、路由也是 200，但永不被消费** → client 半没加载：刷新一次页面；
    再不行检查 Settings → Plugins 里 `idea-bridge` 是否为 active。
 5. 排掉以上后看 inbox 里消息的 `text` 字段：只有 `text` 会进 composer，其余字段只用于匹配。
@@ -234,7 +237,8 @@ host 半没跑起来。按顺序检查：
 | `ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({name, id, order}, C))` | 该槽位是 `list`、`scope: session`，`id` 必填：`dsh-cordis-client-runner/lib/client.js:3338-3398`；同款注册写法见 `dsh-client-ui-conversation/lib/client.js:17205-17223`（`id: "queue", order: 20`）与 `:19301-19307`（`id: "todo", order: 0`），`id: "goal", order: 10` 见 `dsh-client-ui-goal/lib/client.js:604-609` —— 本包取 `order: 15` 插在 goal 与 queue 之间 |
 | dock 组件能拿到 `inputActions` / `sessionId` / `useSessions`   | 槽位标准 props 表：`dsh-cordis-client-runner/lib/client.js:3366-3385`（`inputActions: InputActions`、`sessionId: SessionId`、`useSessions: UseSessions`）。`conversation.input.activity` 是同一组 props（`:3269-3288`），而 voice-input 正是靠它解构出 `inputActions`（`dsh-experimental-client-ui-voice-input/lib/client.js:1832`、注册处 `:2919`） |
 | `setDraft(text)` / `submit()`                                | `dsh-client-ui-conversation/lib/client.js:14911-14938`（`actions` 面）；经 `ctx.uiSession.provide({hooks:["conversation","input"], props:["inputActions"]})` 提供给 session 作用域：`:19709-19725` |
-| 会话 cwd 用 `useSessions((s) => s.byId[sessionId]?.cwd)` 取   | 同包实际用法 `dsh-client-ui-conversation/lib/client.js:17749`；字段声明 `SessionSummary.cwd?`：`dsh-api-session-controller/lib/typert.host.js:2967` |
+| 会话项目身份取 Workspace `path` / 投影 `workingDirectory` / `cwd` 任一 | `useWorkspaces(s=>s).items[].path/sessionIds`（WorkspaceView，`dsh-api-workspace-controller/lib/index.js` `workspaceView()`）；`useSessions(s=>s).projectionsBySession[id].values.workingDirectory ?? byId[id].projectionValues.workingDirectory ?? byId[id].cwd`（`dsh-api-session-controller/lib/types/client/sessions/directories.js` `selectSessionDirectory`，会话 UI 自己也这样读）。三者全无 = 身份未知，**不领取**（v1.4 失败关闭） |
+| 单飞领取用 `.claim` + v1.4 来源头 | 契约 §4：`writeFile(marker, JSON.stringify({pid, at, sessionId?, project?}), {flag:'wx'})`；`sessionId`/`project` 来自 `x-idea-bridge-session` / `x-idea-bridge-project`（project 由 client 做 `encodeURIComponent`，host `decodeURIComponent`，非 ASCII 项目路径不进 header 原文）。IDEA 侧读 JSON 判断错投，旧的两行文本标记仍兼容 |
 | 页面内同源 fetch 能通过认证                                 | 路由声明 `auth: "required"`；浏览器页面自带会话凭据（桌面端由主进程代理注入），同源 `fetch` 不带额外伪造头即可被 WebServer 放行。`curl` 没有凭据时得到 401/403 属正常 |
 | 清理策略                                                     | pending 里丢弃超过 10 分钟的消息（只读不消费）；host 半每 60s 扫一遍删掉超过 10 分钟的 `.json` **和** `.claim`——因为「不属于本会话」的消息故意不 claim/ack，而被领取后崩溃的实例也必须能被回收（契约 §4、§5.2） |
 | 原子领取 `POST /idea-bridge/claim` → `{"claimed":[...]}`     | 契约 §4（v1.1）：对每个 id 用 `writeFile(..., {flag:'wx'})`（即 `O_CREAT\|O_EXCL`）创建 `<inboxDir>/<id>.claim`，只有创建成功的 id 进 `claimed`；这是跨标签页/跨窗口/跨进程的 single-flight，替换掉原先仅存在于单个组件实例内的 `Set`（独立验证报告缺陷 D2） |
@@ -274,7 +278,7 @@ host 半没跑起来。按顺序检查：
    也没有用 `cordis_inspect_query` 在活的 Composition 上复核槽位 props。
 4. **host 半没有经过真实 HTTP 监听**：63 条离线断言 + 独立 harness 覆盖了 `location.json` 的
    6 个字段与 0600 权限、pending 的升序/过期丢弃/字段原样透传、claim 的 `O_EXCL` 单飞与幂等、
-   ack 同时删 `.json` 与 `.claim`、`.claim` 过期回收、400/405/413、闸门先于一切逻辑（401/403）、
+   ack 删 `.json` 并保留 `.claim` 回执、`.claim` 过期回收、400/405/413、闸门先于一切逻辑（401/403）、
    O2 路由照常注册、并发 `apply` 与重载握手归属。真实 Node HTTP 行为（keep-alive、流式 body）未验证。
 5. **没有 locale/icon 资源**：这个 dock 格子永远渲染 `null`，没有任何可见文案，
    所以不引入 locale 文件；代价是插件清单里显示的是包名而非友好标题。

@@ -13,7 +13,7 @@
  *
  * Exit code 0 = every assertion passed.
  */
-import { readFileSync, mkdtempSync, writeFileSync, mkdirSync, statSync, readdirSync, chmodSync, utimesSync, existsSync } from 'node:fs';
+import { readFileSync, mkdtempSync, writeFileSync, mkdirSync, statSync, readdirSync, chmodSync, utimesSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -184,7 +184,6 @@ const bulkFiles = readdirSync(inboxDir).filter((n) => n.startsWith('bulk-'));
 for (const n of bulkFiles) chmodSync(join(inboxDir, n), 0o600);
 for (const n of bulkFiles) { const p = join(inboxDir, n); const t = 0; utimesSync(p, t, t); }
 // clean the bulk items again so later ack counts stay small
-const { rmSync } = await import('node:fs');
 for (const n of bulkFiles) rmSync(join(inboxDir, n), { force: true });
 
 // ---- §4 ack ----------------------------------------------------------------
@@ -211,6 +210,11 @@ const claimRes = makeRes();
 await get('/idea-bridge/claim')(makeReq('POST', JSON.stringify({ ids: [claimId] })), claimRes);
 equal('claim status/body', [claimRes.statusCode, JSON.parse(claimRes.body)], [200, { claimed: [claimId] }]);
 check('claim marker created', existsSync(join(inboxDir, `${claimId}.claim`)));
+const claimMarker = JSON.parse(readFileSync(join(inboxDir, `${claimId}.claim`), 'utf8'));
+equal('claim marker is v1.4 JSON with pid + at',
+  [typeof claimMarker.pid, typeof claimMarker.at], ['number', 'number']);
+equal('a header-less claim records no provenance',
+  [claimMarker.sessionId, claimMarker.project], [undefined, undefined]);
 const claimAgain = makeRes();
 await get('/idea-bridge/claim')(makeReq('POST', JSON.stringify({ ids: [claimId] })), claimAgain);
 equal('second claim of the same id is not granted', [claimAgain.statusCode, JSON.parse(claimAgain.body)], [200, { claimed: [] }]);
@@ -224,8 +228,9 @@ check('a claimed-but-unacked message is still listed (not consumed by claim)',
   JSON.parse(pendingAfterClaim.body).items.some((i) => i.id === claimId));
 const ackClaim = makeRes();
 await get('/idea-bridge/ack')(makeReq('POST', JSON.stringify({ ids: [claimId] })), ackClaim);
-equal('ack removes message + claim together', [ackClaim.statusCode, JSON.parse(ackClaim.body), existsSync(join(inboxDir, `${claimId}.json`)), existsSync(join(inboxDir, `${claimId}.claim`))],
-  [200, { ok: true, removed: 1 }, false, false]);
+equal('ack removes the message and keeps the claim receipt (v1.4)', [ackClaim.statusCode, JSON.parse(ackClaim.body), existsSync(join(inboxDir, `${claimId}.json`)), existsSync(join(inboxDir, `${claimId}.claim`))],
+  [200, { ok: true, removed: 1 }, false, true]);
+rmSync(join(inboxDir, `${claimId}.claim`), { force: true });
 const claimMethod = makeRes();
 await get('/idea-bridge/claim')(makeReq('GET'), claimMethod);
 equal('claim GET -> 405 + Allow', [claimMethod.statusCode, claimMethod.headers.allow], [405, 'POST']);
@@ -235,6 +240,36 @@ equal('claim bad JSON -> 400', claimBad.statusCode, 400);
 const claimTrav = makeRes();
 await get('/idea-bridge/claim')(makeReq('POST', JSON.stringify({ ids: ['../../etc/passwd'] })), claimTrav);
 equal('claim path-traversal id refused', [claimTrav.statusCode, JSON.parse(claimTrav.body)], [200, { claimed: [] }]);
+
+// ---- §4 claim provenance (v1.4) -------------------------------------------
+// The claiming client names its session and matched project; the IDEA side
+// reads them back to prove the claim came from the expected project.
+const provenanceId = 'cccc-444';
+mk(provenanceId, Date.now() - 1000);
+const provenanceReq = makeReq('POST', JSON.stringify({ ids: [provenanceId] }));
+provenanceReq.headers = {
+  'x-idea-bridge-session': 'session-abc',
+  'x-idea-bridge-project': encodeURIComponent('/Users/liyang/项目/foo')
+};
+const provenanceRes = makeRes();
+await get('/idea-bridge/claim')(provenanceReq, provenanceRes);
+equal('provenance claim granted', JSON.parse(provenanceRes.body), { claimed: [provenanceId] });
+const provenanceMarker = JSON.parse(readFileSync(join(inboxDir, `${provenanceId}.claim`), 'utf8'));
+equal('claim marker records the session id', provenanceMarker.sessionId, 'session-abc');
+equal('claim marker records the decoded project path', provenanceMarker.project, '/Users/liyang/项目/foo');
+const badEncodeId = 'cccc-445';
+mk(badEncodeId, Date.now() - 1000);
+const badEncodeReq = makeReq('POST', JSON.stringify({ ids: [badEncodeId] }));
+badEncodeReq.headers = { 'x-idea-bridge-project': '%E0%A4%A' };
+const badEncodeRes = makeRes();
+await get('/idea-bridge/claim')(badEncodeReq, badEncodeRes);
+equal('a malformed project header still claims (provenance is diagnostics)',
+  JSON.parse(badEncodeRes.body), { claimed: [badEncodeId] });
+equal('a malformed project header is dropped, not stored',
+  JSON.parse(readFileSync(join(inboxDir, `${badEncodeId}.claim`), 'utf8')).project, undefined);
+const cleanProvenance = makeRes();
+await get('/idea-bridge/ack')(makeReq('POST', JSON.stringify({ ids: [provenanceId, badEncodeId] })), cleanProvenance);
+equal('provenance messages cleaned up', JSON.parse(cleanProvenance.body).removed, 2);
 
 // ---- method / body validation ---------------------------------------------
 const m1 = makeRes();
